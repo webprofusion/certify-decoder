@@ -1,0 +1,47 @@
+[package]
+name = "certify-decoder"
+version = "0.1.0"
+edition = "2024"
+description = "Certify Decoder — High-craft native Rust PEM, CRT, DER, and PKI certificate & key decoder built with Rune"
+license = "MIT"
+repository = "https://github.com/webprofusion/certify-decoder"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "beb1202349cd91bc28a1e90373288ecf6bf2adfe", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "beb1202349cd91bc28a1e90373288ecf6bf2adfe", default-features = false, features = ["code-editor"] }
+
+# Pure-Rust PKI, X.509, ASN.1 & cryptographic decoding + real signature verification
+x509-parser = "0.17"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Cryptographic hashes & signature verification / public key derivation
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+digest = "0.10"
+signature = "2"
+rsa = { version = "0.9", features = ["sha2", "sha1"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+pkcs8 = { version = "0.10", features = ["encryption", "std"] }
+pkcs1 = "0.7"
+sec1 = { version = "0.7", features = ["der", "pkcs8"] }
+spki = "0.7"
+der = "0.7"
+
+[profile.dev]
+debug = "line-tables-only"
+codegen-units = 32
+
+[profile.dev.package."*"]
+debug = false
+codegen-units = 16
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

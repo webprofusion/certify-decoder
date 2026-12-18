@@ -2,6 +2,8 @@
 
 A native GPU-rendered Rust desktop application for decoding, auditing, and inspecting **PEM, CRT, CER, DER, KEY, CSR, CRL, PKCS#7/CMS, PKCS#12/PFX, and OpenSSH** files, built with [Rune](https://github.com/anomalyco/rune).
 
+![Certify Decoder](docs/screenshot.png)
+
 ## Features
 
 - **Side-by-Side Resizable Split View**

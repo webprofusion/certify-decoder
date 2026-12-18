@@ -16,6 +16,7 @@ A native GPU-rendered Rust desktop application for decoding, auditing, and inspe
 - **Full PKCS#12 / PFX Support (`.pfx`, `.p12`)**: Auto-unlocks passwordless PFX files or prompts with a secure password dialog for encrypted keystores; supports modern PBES2 (PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC) and legacy PKCS#12 PBES1 (3DES-CBC, RC2-40/128-CBC, RC4), BER indefinite-length encoding, MAC verification (HMAC-SHA1/256/384/512 + PBMAC1), SafeBag extraction (certificates, private keys, CRLs, `friendlyName`, `localKeyID`, Microsoft CSP attributes), and one-click toggle between extracted PEM and raw container views.
 - **Automatic Binary DER Detection**: Open or drag-and-drop raw `.der`/`.crt`/`.cer`/`.p7b`/`.pfx`/`.p12` files — auto-probed and converted into canonical PEM alongside full decoding.
 - **Dark & Light Themes** + Keyboard Shortcuts (`Ctrl+O` Open File, `Ctrl+1..4` Inspector Tabs).
+- **In-App GitHub Update Check**: Automatically checks GitHub Releases in the background on startup (and on demand via the version button in the top bar) with one-click download links for your platform.
 - **Zero-C Pure Rust**: No OpenSSL or native C toolchain required.
 
 ## Running
@@ -35,14 +36,34 @@ cargo run -- --snap preview.png --size 1420x880 --scale 2
 cargo run -- --snap preview-chain.png --scene chain --size 1420x880 --scale 2
 ```
 
-## Windows Installer & File Associations
+## Installers & Packaging
 
-Build the release binary and Inno Setup 6 Windows installer (which registers **Certify Decoder** in Windows **Open with**, **Default Apps**, and optionally as the default double-click handler for `.pem`, `.crt`, `.cer`, `.der`, `.pfx`, `.p12`, `.csr`, `.crl`, `.p7b`, `.p7c`, `.key`, and `.pub`):
+### Windows (Inno Setup 6)
+
+Builds the release binary and Windows x64 installer (registering **Certify Decoder** in Windows **Open with**, **Default Apps**, and optional default double-click associations for `.pem`, `.crt`, `.cer`, `.der`, `.pfx`, `.p12`, `.csr`, `.crl`, `.p7b`, `.p7c`, `.key`, and `.pub`):
 
 ```powershell
 # Builds target\release\certify-decoder.exe and target\installer\CertifyDecoderSetup-0.1.0-x64.exe
 powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
+
+### macOS (Universal `.pkg` — Apple Silicon + Intel)
+
+Combines `aarch64-apple-darwin` and `x86_64-apple-darwin` into a Universal `.app` bundle with Finder document-type associations and wraps it into an installer `.pkg`:
+
+```bash
+./installer/macos/build-pkg.sh
+```
+
+### Linux x64 (`.deb` and `.tar.gz`)
+
+```bash
+./installer/linux/build-linux.sh
+```
+
+### Automated Multi-Platform Release (GitHub Actions)
+
+Run the **Release Build** workflow manually from the GitHub Actions tab (`workflow_dispatch`) and optionally supply a version code (or leave it blank to use the version in `Cargo.toml` on `main`). It builds and tests **Windows x64** (`.exe` installer + portable `.zip`), **macOS Universal** (`.pkg`), and **Linux x64** (`.deb` + `.tar.gz`), generates `SHA256SUMS.txt`, tags `main`, and publishes the GitHub Release.
 
 ## License
 

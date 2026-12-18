@@ -10,6 +10,7 @@
 mod decoder;
 mod state;
 mod ui;
+mod updater;
 
 use std::path::PathBuf;
 
@@ -63,7 +64,7 @@ fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
 }
 
 fn main() {
-    let spec = AppSpec::<AppState> {
+    let mut spec = AppSpec::<AppState> {
         scenes: &[
             ("light", |s| {
                 s.dark = false;
@@ -93,10 +94,18 @@ fn main() {
         ],
         ..AppSpec::new("Certify Decoder", (1420.0, 880.0), init_state, ui::view)
     };
+    spec.setup = Some(|s: &mut AppState, waker| s.update_latest.set_waker(waker));
+    spec.poll = Some(|s: &mut AppState, _, _| s.poll_update_check());
 
-    App::new(spec)
-        .on_key_capture(on_key_capture)
+    let app = App::new(spec);
+    let handle = app.handle();
+    app.on_key_capture(on_key_capture)
         .on_open_files(|s, files, _| s.load_multiple_files(files))
+        .on_ready(move |_| {
+            if !rune::is_headless() {
+                handle.update(|s, _| s.start_update_check(false));
+            }
+        })
         .run();
 }
 
@@ -181,5 +190,31 @@ mod ui_tests {
         rt.update(|s, _| s.toggle_pfx_raw_view());
         rt.frame(1.0 / 60.0);
         assert!(rt.find("btn-pfx-extract-all").is_some());
+    }
+
+    #[test]
+    fn ui_update_available_badge_and_dialog_render() {
+        use crate::updater::{ReleaseInfo, UpdateStatus};
+
+        let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
+        state.update_status = UpdateStatus::Available(ReleaseInfo {
+            version: "9.9.0".into(),
+            tag: "9.9.0".into(),
+            title: "Certify Decoder 9.9.0".into(),
+            html_url: "https://github.com/webprofusion/certify-decoder/releases/tag/9.9.0".into(),
+            download_url: Some("https://github.com/webprofusion/certify-decoder/releases/download/9.9.0/CertifyDecoderSetup-9.9.0-x64.exe".into()),
+            download_name: Some("CertifyDecoderSetup-9.9.0-x64.exe".into()),
+            published_date: Some("2026-12-20".into()),
+            notes_preview: "Highlights\n- Multi-platform release".into(),
+        });
+
+        let mut rt = Runtime::new(state, ui::view, (1420.0, 880.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("btn-update-available").expect("update badge visible");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.update_dialog_open);
+        assert!(rt.find("btn-update-download").is_some());
     }
 }

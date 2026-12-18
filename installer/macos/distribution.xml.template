@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Certify Decoder __VERSION__</title>
+    <organization>com.webprofusion</organization>
+    <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <license file="LICENSE" mime-type="text/plain"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.webprofusion.certify-decoder"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.webprofusion.certify-decoder" visible="false" title="Certify Decoder">
+        <pkg-ref id="com.webprofusion.certify-decoder"/>
+    </choice>
+    <pkg-ref id="com.webprofusion.certify-decoder" version="__VERSION__" onConclusion="none">CertifyDecoderComponent.pkg</pkg-ref>
+</installer-gui-script>

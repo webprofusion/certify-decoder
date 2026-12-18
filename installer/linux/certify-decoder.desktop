@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Certify Decoder
+GenericName=PKI Certificate & Key Decoder
+Comment=Decode, audit, and inspect PEM, CRT, CER, DER, PFX/PKCS#12, CSR, CRL, PKCS#7, and key files
+Exec=certify-decoder %F
+Icon=certify-decoder
+Terminal=false
+Categories=Development;Security;Utility;
+MimeType=application/x-pem-file;application/pkix-cert;application/x-x509-ca-cert;application/x-x509-user-cert;application/x-pkcs12;application/pkcs10;application/pkix-crl;application/pkcs7-mime;application/x-pkcs7-certificates;
+StartupNotify=true
+StartupWMClass=certify-decoder

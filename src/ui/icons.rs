@@ -121,3 +121,9 @@ pub static CHEVRON_RIGHT: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.25 4.5L9.75 8L6.25 11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+pub static REFRESH: Icon = Icon {
+    name: "pem-refresh",
+    view: 16.0,
+    body: r#"<path d="M13.25 8A5.25 5.25 0 1 1 11.6 4.15M13.25 2.75V5.5H10.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

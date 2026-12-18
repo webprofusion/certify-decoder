@@ -1,0 +1,274 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version code to release (e.g. 0.2.0). Leave empty to use Cargo.toml version on main."
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create GitHub Release as a draft"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.version || 'main' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve and validate version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+
+          if [[ -n "${INPUT_VERSION// }" ]]; then
+            RAW_VER="${INPUT_VERSION}"
+          else
+            RAW_VER="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)"
+          fi
+          VERSION="${RAW_VER#v}"
+          VERSION="${VERSION#V}"
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version '$VERSION'. Expected format like 0.2.0 or 0.2.0-rc.1."
+            exit 1
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            echo "::error::Git tag '${VERSION}' already exists. Supply a new version code."
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "$INPUT_PRERELEASE" == "true" || "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release version: ${VERSION} (commit ${SHA:0:9}, prerelease=${PRERELEASE})"
+
+  build-windows:
+    name: Build Windows x64 Installer
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CERTIFY_APP_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-x64
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build release binary and Windows installer
+        shell: pwsh
+        run: |
+          .\installer\build-installer.ps1 `
+            -Version "${{ needs.prepare.outputs.version }}" `
+            -OutputDir "release-artifacts" `
+            -CreatePortableZip
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-windows-x64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal PKG
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CERTIFY_APP_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-macos-universal
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build universal macOS .pkg installer
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_INSTALLER_SIGN_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGN_IDENTITY }}
+        run: |
+          chmod +x installer/macos/build-pkg.sh
+          ./installer/macos/build-pkg.sh \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --output-dir "release-artifacts"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-macos-universal
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x64 Packages
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CERTIFY_APP_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-x64
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build Linux x64 .deb and .tar.gz
+        run: |
+          chmod +x installer/linux/build-linux.sh
+          ./installer/linux/build-linux.sh \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --output-dir "release-artifacts"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-linux-x64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release and tag main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          IS_DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            EXTRA_ARGS+=(--draft)
+          fi
+
+          gh release create "$VERSION" \
+            release-assets/* \
+            --target "$TARGET_SHA" \
+            --title "Certify Decoder ${VERSION}" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"

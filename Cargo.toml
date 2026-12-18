@@ -9,6 +9,7 @@ repository = "https://github.com/webprofusion/certify-decoder"
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "beb1202349cd91bc28a1e90373288ecf6bf2adfe", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "beb1202349cd91bc28a1e90373288ecf6bf2adfe", default-features = false, features = ["code-editor"] }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "beb1202349cd91bc28a1e90373288ecf6bf2adfe", default-features = false, features = ["net"] }
 
 # Pure-Rust PKI, X.509, ASN.1 & cryptographic decoding + real signature verification
 x509-parser = "0.17"

@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rune::{TextEdit, Tx};
+use rune::{Latest, TextEdit, Tx};
 
 use crate::decoder::chain::reorder_blocks_leaf_to_root;
 use crate::decoder::pem::encode_pem;
 use crate::decoder::pfx::{DecodedPfx, decode_pfx, looks_like_pfx};
 use crate::decoder::samples::SamplePreset;
 use crate::decoder::{BlockPayload, DecodedBlock, Document};
+use crate::updater::{APP_VERSION, UpdateCheckOutcome, UpdateStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -98,6 +99,12 @@ pub struct AppState {
     pub drag_over: bool,
     /// Floating status toast message + expiry time.
     pub toast: Option<(String, Instant)>,
+    /// GitHub release update check state.
+    pub update_status: UpdateStatus,
+    /// Whether the Update Available / Release Info modal dialog is open.
+    pub update_dialog_open: bool,
+    /// Background worker channel for non-blocking GitHub release checks.
+    pub update_latest: Latest<(bool, Result<UpdateCheckOutcome, String>)>,
     /// Generation counter for syntax highlight cache invalidation.
     pub doc_rev: u64,
 }
@@ -127,6 +134,9 @@ impl AppState {
             selected_asn1: None,
             drag_over: false,
             toast: None,
+            update_status: UpdateStatus::Idle,
+            update_dialog_open: false,
+            update_latest: Latest::default(),
             doc_rev: 1,
         };
         state.init_default_expansions();
@@ -580,6 +590,50 @@ impl AppState {
         self.toast.as_ref().and_then(|(msg, exp)| {
             if Instant::now() < *exp { Some(msg.as_str()) } else { None }
         })
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) {
+        if self.update_status == UpdateStatus::Checking {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        if manual {
+            self.notify("Checking GitHub for updates...");
+        }
+        self.update_latest.request(manual, |is_manual| {
+            (is_manual, crate::updater::check_latest_release())
+        });
+    }
+
+    pub fn poll_update_check(&mut self) -> bool {
+        let Some((manual, result)) = self.update_latest.take() else {
+            return false;
+        };
+        match result {
+            Ok(UpdateCheckOutcome::Available(info)) => {
+                let ver = info.version.clone();
+                self.update_status = UpdateStatus::Available(info);
+                if manual {
+                    self.update_dialog_open = true;
+                    self.toast = None;
+                } else {
+                    self.notify(format!("Update available: Certify Decoder v{ver}"));
+                }
+            }
+            Ok(UpdateCheckOutcome::UpToDate { latest }) => {
+                self.update_status = UpdateStatus::UpToDate { latest };
+                if manual {
+                    self.notify(format!("Certify Decoder v{APP_VERSION} is up to date"));
+                }
+            }
+            Err(err) => {
+                self.update_status = UpdateStatus::Error(err.clone());
+                if manual {
+                    self.notify(err);
+                }
+            }
+        }
+        true
     }
 
     pub fn toggle_ext(&mut self, oid: &str) {

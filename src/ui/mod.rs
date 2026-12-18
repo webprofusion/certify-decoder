@@ -9,10 +9,10 @@ pub mod inspector;
 pub mod pem_pane;
 
 use rune::color::hex;
-use rune::{Color, Cx, El, FileDialogOptions, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
-    PaletteSeed, SplitPane, TextInput, root,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, IconButton,
+    IconButtonVariant, Kit, PaletteSeed, SplitPane, TextInput, root,
 };
 
 pub fn sized(s: TextStyle, size: f32) -> TextStyle {
@@ -21,6 +21,7 @@ pub fn sized(s: TextStyle, size: f32) -> TextStyle {
 
 use crate::decoder::samples::SamplePreset;
 use crate::state::AppState;
+use crate::updater::{APP_VERSION, GITHUB_RELEASES_PAGE, UpdateStatus};
 
 /// Curated semantic accent palette for both Dark and Light modes.
 #[derive(Clone, Copy)]
@@ -268,6 +269,106 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
             .build(&k, &mut layer);
     }
 
+    // GitHub Release Update Modal Dialog
+    if s.update_dialog_open
+        && let UpdateStatus::Available(rel) = &s.update_status
+    {
+        let html_url = rel.html_url.clone();
+        let download_url = rel.download_url.clone();
+        let download_name = rel.download_name.clone();
+
+        let mut version_row = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .flex_wrap()
+            .child(Badge::new(format!("Current v{APP_VERSION}")).variant(BadgeVariant::Subtle).build(&k))
+            .child(text("→").font(k.ty.small_medium).color(k.c.text_faint))
+            .child(Badge::new(format!("Latest v{}", rel.version)).variant(BadgeVariant::Accent).build(&k));
+        if let Some(date) = &rel.published_date {
+            version_row = version_row
+                .child(spacer())
+                .child(text(format!("Released {date}")).font(k.ty.small).color(k.c.text_muted));
+        }
+
+        let mut body = col().w_full().gap(12.0).child(version_row);
+
+        if !rel.notes_preview.is_empty() {
+            body = body.child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.layer_02.alpha(0.65))
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        text(&rel.notes_preview)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    ),
+            );
+        }
+
+        let mut actions = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new("Later")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.update_dialog_open = false)
+                    .build(&k)
+                    .key("btn-update-later"),
+            )
+            .child(spacer())
+            .child(
+                Button::new("View Release")
+                    .variant(if download_url.is_some() { ButtonVariant::Neutral } else { ButtonVariant::Contrast })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                        let _ = tx.open_url(&html_url);
+                        st.update_dialog_open = false;
+                    })
+                    .build(&k)
+                    .key("btn-update-view"),
+            );
+
+        if let Some(dl_url) = download_url {
+            let dl_label = match download_name {
+                Some(ref name) if name.ends_with(".exe") => "Download Windows Installer",
+                Some(ref name) if name.ends_with(".pkg") => "Download macOS Installer",
+                Some(ref name) if name.ends_with(".deb") => "Download Linux (.deb)",
+                _ => "Download Update",
+            };
+            actions = actions.child(
+                Button::new(dl_label)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::DOWNLOAD)
+                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                        let _ = tx.open_url(&dl_url);
+                        st.update_dialog_open = false;
+                    })
+                    .build(&k)
+                    .key("btn-update-download"),
+            );
+        }
+
+        body = body.child(actions);
+
+        Dialog::new("update-available", format!("Update Available — {}", rel.title))
+            .open(true)
+            .width(500.0)
+            .fit()
+            .body_padded(true)
+            .description("A newer release of Certify Decoder is available on GitHub.")
+            .child(body)
+            .on_close(|st: &mut AppState| st.update_dialog_open = false)
+            .build(&k, &mut layer);
+    }
+
     // Floating status toast at bottom-right
     if let Some(msg) = s.active_toast() {
         layer.push(
@@ -407,6 +508,50 @@ fn build_header(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
         .build(k)
         .key("btn-save-pem");
 
+    let update_btn = match &s.update_status {
+        UpdateStatus::Available(rel) => {
+            let label = format!("Update v{}", rel.version);
+            row()
+                .key("btn-update-available")
+                .role("button")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(9.0)
+                .py(5.0)
+                .gap(5.0)
+                .center_y()
+                .radius(7.0)
+                .fill(tc.emerald.alpha(if k.dark { 0.18 } else { 0.12 }))
+                .hover(tc.emerald.alpha(if k.dark { 0.28 } else { 0.20 }))
+                .border(1.0, tc.emerald.alpha(0.5))
+                .child(icon(&icons::DOWNLOAD, 12.0).color(tc.emerald))
+                .child(text(label).font(k.ty.small_medium).color(tc.emerald))
+                .on_press(|st: &mut AppState| st.update_dialog_open = true)
+        }
+        UpdateStatus::Checking => Button::new("Checking…")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .icon(&icons::REFRESH)
+            .build(k)
+            .key("btn-update-check"),
+        UpdateStatus::Error(_) => Button::new(format!("v{APP_VERSION}"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .icon(&icons::REFRESH)
+            .help("Last update check failed — click to check GitHub again (or open Releases)")
+            .on_press(|st: &mut AppState| st.start_update_check(true))
+            .build(k)
+            .key("btn-update-check"),
+        UpdateStatus::Idle | UpdateStatus::UpToDate { .. } => Button::new(format!("v{APP_VERSION}"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Mini)
+            .icon(&icons::REFRESH)
+            .help(format!("Check GitHub for updates ({GITHUB_RELEASES_PAGE})"))
+            .on_press(|st: &mut AppState| st.start_update_check(true))
+            .build(k)
+            .key("btn-update-check"),
+    };
+
     let theme_btn = IconButton::new(if s.dark { &icons::SUN } else { &icons::MOON })
         .variant(IconButtonVariant::GhostMuted)
         .help(if s.dark { "Switch to Light Mode" } else { "Switch to Dark Mode" })
@@ -428,6 +573,7 @@ fn build_header(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
         .child(sample_bar)
         .child(open_btn)
         .child(save_pem_btn)
+        .child(update_btn)
         .child(theme_btn)
 }
 

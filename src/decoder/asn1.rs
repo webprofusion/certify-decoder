@@ -103,12 +103,23 @@ fn parse_one(
 
     let len_byte = *buf.get(pos)?;
     pos += 1;
-    let content_len: usize = if (len_byte & 0x80) == 0 {
-        len_byte as usize
+    let is_indefinite = len_byte == 0x80;
+    let (content_len, content_end, next_offset) = if is_indefinite {
+        if !constructed {
+            return None;
+        }
+        // Scan children until EOC (0x00 0x00)
+        (0usize, 0usize, 0usize)
+    } else if (len_byte & 0x80) == 0 {
+        let len = len_byte as usize;
+        let end = pos.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        (len, end, end)
     } else {
         let num_octets = (len_byte & 0x7F) as usize;
         if num_octets == 0 || num_octets > 4 {
-            // Indefinite length or implausibly large
             return None;
         }
         let mut len = 0usize;
@@ -117,15 +128,14 @@ fn parse_one(
             pos += 1;
             len = len.checked_shl(8)?.checked_add(b as usize)?;
         }
-        len
+        let end = pos.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        (len, end, end)
     };
 
     let header_len = pos - offset;
-    let content_end = pos.checked_add(content_len)?;
-    if content_end > buf.len() {
-        return None;
-    }
-    let content = &buf[pos..content_end];
 
     let tag_class = match class_bits {
         0 => "UNIVERSAL",
@@ -150,14 +160,33 @@ fn parse_one(
 
     let mut children = Vec::new();
     let mut encapsulated = false;
+    let final_content_len;
+    let final_content_end;
+    let final_next;
 
-    if constructed {
+    if is_indefinite {
         let mut cpos = pos;
         let mut cidx = 0usize;
-        while cpos < content_end && *count < MAX_NODES {
+        let mut found_eoc = false;
+        while cpos + 1 < buf.len() {
+            if buf[cpos] == 0x00 && buf[cpos + 1] == 0x00 {
+                found_eoc = true;
+                break;
+            }
+            if *count >= MAX_NODES {
+                // Skip remaining children to find matching EOC so parent length stays accurate
+                if let Some(end) = skip_tlv(buf, cpos, depth + 1) {
+                    if end <= cpos {
+                        break;
+                    }
+                    cpos = end;
+                    continue;
+                }
+                break;
+            }
             let child_id = format!("{id}.{cidx}");
             match parse_one(buf, cpos, depth + 1, &child_id, count) {
-                Some((child, next)) if next > cpos && next <= content_end => {
+                Some((child, next)) if next > cpos && next <= buf.len() => {
                     children.push(child);
                     cpos = next;
                     cidx += 1;
@@ -165,40 +194,65 @@ fn parse_one(
                 _ => break,
             }
         }
-    } else if class_bits == 0 && (tag_number == 4 || tag_number == 3) && content.len() >= 2 {
-        // Probe encapsulated ASN.1 inside OCTET STRING (4) or BIT STRING (3)
-        let inner_start = if tag_number == 3 {
-            // BIT STRING: first byte is unused bits count (must be 0 for byte-aligned DER)
-            if content[0] == 0 && content.len() >= 3 { pos + 1 } else { content_end }
-        } else {
-            pos
-        };
-        if inner_start < content_end && looks_like_complete_tlv(buf, inner_start, content_end) {
-            let mut cpos = inner_start;
+        final_content_end = cpos;
+        final_content_len = cpos.saturating_sub(pos);
+        final_next = if found_eoc { cpos + 2 } else { cpos };
+    } else {
+        final_content_len = content_len;
+        final_content_end = content_end;
+        final_next = next_offset;
+        let content = &buf[pos..content_end];
+
+        if constructed {
+            let mut cpos = pos;
             let mut cidx = 0usize;
-            let mut probe_nodes = Vec::new();
-            let mut ok = true;
             while cpos < content_end && *count < MAX_NODES {
                 let child_id = format!("{id}.{cidx}");
                 match parse_one(buf, cpos, depth + 1, &child_id, count) {
                     Some((child, next)) if next > cpos && next <= content_end => {
-                        probe_nodes.push(child);
+                        children.push(child);
                         cpos = next;
                         cidx += 1;
                     }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
+                    _ => break,
                 }
             }
-            if ok && cpos == content_end && !probe_nodes.is_empty() {
-                children = probe_nodes;
-                encapsulated = true;
+        } else if class_bits == 0 && (tag_number == 4 || tag_number == 3) && content.len() >= 2 {
+            // Probe encapsulated ASN.1 inside OCTET STRING (4) or BIT STRING (3)
+            let inner_start = if tag_number == 3 {
+                // BIT STRING: first byte is unused bits count (must be 0 for byte-aligned DER)
+                if content[0] == 0 && content.len() >= 3 { pos + 1 } else { content_end }
+            } else {
+                pos
+            };
+            if inner_start < content_end && looks_like_complete_tlv(buf, inner_start, content_end) {
+                let mut cpos = inner_start;
+                let mut cidx = 0usize;
+                let mut probe_nodes = Vec::new();
+                let mut ok = true;
+                while cpos < content_end && *count < MAX_NODES {
+                    let child_id = format!("{id}.{cidx}");
+                    match parse_one(buf, cpos, depth + 1, &child_id, count) {
+                        Some((child, next)) if next > cpos && next <= content_end => {
+                            probe_nodes.push(child);
+                            cpos = next;
+                            cidx += 1;
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && cpos == content_end && !probe_nodes.is_empty() {
+                    children = probe_nodes;
+                    encapsulated = true;
+                }
             }
         }
     }
 
+    let content = &buf[pos..final_content_end];
     let (value_preview, annotation) = decode_preview(class_bits, tag_number, constructed, content, encapsulated, children.len());
     let content_hex = format_hex_compact(content, 64);
 
@@ -211,13 +265,65 @@ fn parse_one(
         encapsulated,
         offset,
         header_len,
-        content_len,
+        content_len: final_content_len,
         value_preview,
         annotation,
         content_hex,
         children,
     };
-    Some((node, content_end))
+    Some((node, final_next))
+}
+
+fn skip_tlv(buf: &[u8], offset: usize, depth: usize) -> Option<usize> {
+    if offset >= buf.len() || depth > MAX_DEPTH + 8 {
+        return None;
+    }
+    let first = buf[offset];
+    let constructed = (first & 0x20) != 0;
+    let mut pos = offset + 1;
+    if (first & 0x1F) == 0x1F {
+        loop {
+            let b = *buf.get(pos)?;
+            pos += 1;
+            if (b & 0x80) == 0 {
+                break;
+            }
+        }
+    }
+    let len_byte = *buf.get(pos)?;
+    pos += 1;
+    if len_byte == 0x80 {
+        if !constructed {
+            return None;
+        }
+        let mut cpos = pos;
+        while cpos + 1 < buf.len() {
+            if buf[cpos] == 0x00 && buf[cpos + 1] == 0x00 {
+                return Some(cpos + 2);
+            }
+            let next = skip_tlv(buf, cpos, depth + 1)?;
+            if next <= cpos {
+                return None;
+            }
+            cpos = next;
+        }
+        None
+    } else if (len_byte & 0x80) == 0 {
+        let end = pos.checked_add(len_byte as usize)?;
+        (end <= buf.len()).then_some(end)
+    } else {
+        let n = (len_byte & 0x7F) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for _ in 0..n {
+            len = len.checked_shl(8)?.checked_add(*buf.get(pos)? as usize)?;
+            pos += 1;
+        }
+        let end = pos.checked_add(len)?;
+        (end <= buf.len()).then_some(end)
+    }
 }
 
 fn looks_like_complete_tlv(buf: &[u8], start: usize, end: usize) -> bool {

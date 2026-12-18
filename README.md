@@ -11,7 +11,8 @@ A native GPU-rendered Rust desktop application for decoding, auditing, and inspe
     - **Chain & Keys**: Visual trust chain hierarchy (Leaf → Intermediate → Root) with real pure-Rust cryptographic signature verification (RSA PKCS#1 v1.5, ECDSA P-256/P-384, Ed25519), AKI↔SKI linkage checks, SPKI SHA-256 Certificate ↔ Private Key ↔ CSR matching, and one-click **Reorder Leaf → Root**.
     - **ASN.1 Tree**: Expandable/collapsible DER TLV tree with color-coded tag pills, byte offsets, header/content lengths, 150+ PKI OID lookups, automatic encapsulated DER expansion inside `OCTET STRING`/`BIT STRING`, and a node detail bar.
     - **Hex & Raw**: Canonical 16-byte-per-row Hex + ASCII dump with Copy Hex, Copy Base64, and Save `.der`.
-- **Automatic Binary DER Detection**: Open or drag-and-drop raw `.der`/`.crt`/`.cer`/`.p7b`/`.pfx` files — auto-probed and converted into canonical PEM alongside full decoding.
+- **Full PKCS#12 / PFX Support (`.pfx`, `.p12`)**: Auto-unlocks passwordless PFX files or prompts with a secure password dialog for encrypted keystores; supports modern PBES2 (PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC) and legacy PKCS#12 PBES1 (3DES-CBC, RC2-40/128-CBC, RC4), BER indefinite-length encoding, MAC verification (HMAC-SHA1/256/384/512 + PBMAC1), SafeBag extraction (certificates, private keys, CRLs, `friendlyName`, `localKeyID`, Microsoft CSP attributes), and one-click toggle between extracted PEM and raw container views.
+- **Automatic Binary DER Detection**: Open or drag-and-drop raw `.der`/`.crt`/`.cer`/`.p7b`/`.pfx`/`.p12` files — auto-probed and converted into canonical PEM alongside full decoding.
 - **Dark & Light Themes** + Keyboard Shortcuts (`Ctrl+O` Open File, `Ctrl+1..4` Inspector Tabs).
 - **Zero-C Pure Rust**: No OpenSSL or native C toolchain required.
 
@@ -30,6 +31,15 @@ cargo test
 # Render headless 2x PNG screenshots of built-in scenes (default, light, chain, asn1, hex, key, audit, crl)
 cargo run -- --snap preview.png --size 1420x880 --scale 2
 cargo run -- --snap preview-chain.png --scene chain --size 1420x880 --scale 2
+```
+
+## Windows Installer & File Associations
+
+Build the release binary and Inno Setup 6 Windows installer (which registers **Certify Decoder** in Windows **Open with**, **Default Apps**, and optionally as the default double-click handler for `.pem`, `.crt`, `.cer`, `.der`, `.pfx`, `.p12`, `.csr`, `.crl`, `.p7b`, `.p7c`, `.key`, and `.pub`):
+
+```powershell
+# Builds target\release\certify-decoder.exe and target\installer\CertifyDecoderSetup-0.1.0-x64.exe
+powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 
 ## License

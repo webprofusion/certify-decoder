@@ -104,6 +104,12 @@ pub static EYE: Icon = Icon {
     body: r#"<path d="M1.75 8C3.1 5.2 5.3 3.75 8 3.75C10.7 3.75 12.9 5.2 14.25 8C12.9 10.8 10.7 12.25 8 12.25C5.3 12.25 3.1 10.8 1.75 8Z" stroke="currentColor" stroke-width="1.25" fill="none"/><circle cx="8" cy="8" r="1.75" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
 };
 
+pub static EYE_OFF: Icon = Icon {
+    name: "pem-eye-off",
+    view: 16.0,
+    body: r#"<path d="M2.25 2.25L13.75 13.75M6.6 6.6A1.75 1.75 0 0 0 9.4 9.4M4.3 4.8C3.15 5.6 2.3 6.7 1.75 8C3.1 10.8 5.3 12.25 8 12.25C9.25 12.25 10.4 11.9 11.4 11.3M6.9 3.85C7.25 3.78 7.62 3.75 8 3.75C10.7 3.75 12.9 5.2 14.25 8C13.85 8.85 13.3 9.6 12.65 10.25" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 pub static CHEVRON_DOWN: Icon = Icon {
     name: "pem-chev-down",
     view: 16.0,

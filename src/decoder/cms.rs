@@ -1,12 +1,12 @@
-//! PKCS#7 / CMS (`PKCS7`, `CMS`) and PKCS#12 (`.p12` / `.pfx`) container decoder.
+//! PKCS#7 / CMS (`PKCS7`, `CMS`) container decoder.
 //!
-//! Walks the ASN.1 ContentInfo structure to identify SignedData / EnvelopedData / PFX,
+//! Walks the ASN.1 ContentInfo structure to identify SignedData / EnvelopedData,
 //! extract digest algorithms, signer count, and **every embedded X.509 certificate**
 //! (with raw DER preserved so the user can extract all certs into the editor with one click!).
 
 use serde::Serialize;
 
-use super::asn1::{Asn1Node, parse_asn1_tree};
+use super::asn1::parse_asn1_tree;
 use super::oid;
 use super::x509_cert::{DecodedCert, DiagSeverity, Diagnostic, Fingerprints, compute_fingerprints, decode_certificate};
 
@@ -43,13 +43,6 @@ pub fn decode_cms_or_pkcs7(der: &[u8]) -> Result<DecodedCms, String> {
     }
 
     let fingerprints = compute_fingerprints(der);
-
-    // Check if PKCS#12 PFX: SEQUENCE { version INTEGER (3), authSafe ContentInfo, [macData] }
-    if root.children.first().is_some_and(|c| c.tag_name == "INTEGER")
-        && root.children.get(1).is_some_and(|c| c.tag_name == "SEQUENCE")
-    {
-        return decode_pfx_container(root, fingerprints);
-    }
 
     // Standard CMS / PKCS#7 ContentInfo: SEQUENCE { contentType OID, [0] EXPLICIT content }
     let ct_oid = root
@@ -153,51 +146,6 @@ pub fn decode_cms_or_pkcs7(der: &[u8]) -> Result<DecodedCms, String> {
         details,
         fingerprints,
         diagnostics,
-    })
-}
-
-fn decode_pfx_container(root: &Asn1Node, fingerprints: Fingerprints) -> Result<DecodedCms, String> {
-    let ver = root.children.first().and_then(|c| c.value_preview.clone()).unwrap_or_else(|| "3".into());
-    let mut details = vec![
-        ("Container".into(), "PKCS#12 / PFX Keystore".into()),
-        ("PFX Version".into(), format!("v{ver}")),
-    ];
-    if let Some(auth_safe) = root.children.get(1)
-        && let Some(as_oid) = auth_safe.children.first().and_then(|c| c.value_preview.as_deref())
-    {
-        details.push(("AuthSafe Content".into(), format!("{} ({as_oid})", oid::display_name(as_oid))));
-    }
-    if let Some(mac_data) = root.children.get(2) {
-        if let Some(mac_alg) = mac_data
-            .children
-            .first()
-            .and_then(|d| d.children.first())
-            .and_then(|a| a.children.first())
-            .and_then(|o| o.value_preview.as_deref())
-        {
-            details.push(("MAC Digest Algorithm".into(), oid::display_name(mac_alg)));
-        }
-        if let Some(iters) = mac_data.children.get(2).and_then(|i| i.value_preview.as_deref()) {
-            details.push(("MAC Iterations".into(), iters.to_owned()));
-        }
-    }
-
-    Ok(DecodedCms {
-        container_kind: "PKCS#12 / PFX".into(),
-        content_type_oid: "1.2.840.113549.1.12".into(),
-        content_type_name: "PKCS#12 PFX Keystore".into(),
-        version: Some(ver),
-        digest_algorithms: Vec::new(),
-        embedded_certs: Vec::new(),
-        embedded_crls_count: 0,
-        signer_count: 0,
-        details,
-        fingerprints,
-        diagnostics: vec![Diagnostic {
-            severity: DiagSeverity::Info,
-            title: "PKCS#12 / PFX Keystore Detected".into(),
-            detail: "Inspect the ASN.1 tree for SafeBags & MAC structure, or export PEM with `openssl pkcs12 -in file.pfx -nodes`.".into(),
-        }],
     })
 }
 

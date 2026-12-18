@@ -13,6 +13,7 @@ pub mod cms;
 pub mod keys;
 pub mod oid;
 pub mod pem;
+pub mod pfx;
 pub mod samples;
 pub mod x509_cert;
 pub mod x509_crl;
@@ -28,6 +29,7 @@ use self::chain::{ChainAnalysis, analyze_document};
 use self::cms::{DecodedCms, decode_cms_or_pkcs7};
 use self::keys::{DecodedKey, KeyCategory, decode_key_block};
 use self::pem::{RawPemBlock, encode_pem, looks_like_pem_or_text, scan_pem_blocks, try_decode_bare_base64_der};
+use self::pfx::{DecodedPfx, PfxMacStatus, decode_pfx, looks_like_pfx};
 use self::x509_cert::{
     DecodedCert, DiagSeverity, Diagnostic, Fingerprints, ValidityStatus, compute_fingerprints,
     decode_certificate,
@@ -59,6 +61,7 @@ pub enum BlockPayload {
     Crl(Box<DecodedCrl>),
     Key(Box<DecodedKey>),
     Cms(Box<DecodedCms>),
+    Pfx(Box<DecodedPfx>),
     SshPublicKey(Box<DecodedSshPub>),
     Unknown(Box<DecodedUnknown>),
     Error(String),
@@ -96,9 +99,8 @@ impl DecodedBlock {
             BlockPayload::Csr(_) => "CSR",
             BlockPayload::Crl(_) => "CRL",
             BlockPayload::Key(k) => k.category.label(),
-            BlockPayload::Cms(c) => {
-                if c.container_kind.contains("12") { "PKCS#12" } else { "PKCS#7 / CMS" }
-            }
+            BlockPayload::Cms(_) => "PKCS#7 / CMS",
+            BlockPayload::Pfx(_) => "PKCS#12 / PFX",
             BlockPayload::SshPublicKey(_) => "SSH Public Key",
             BlockPayload::Unknown(_) => "ASN.1 / DER",
             BlockPayload::Error(_) => "Invalid Block",
@@ -127,6 +129,16 @@ impl DecodedBlock {
                 .unwrap_or_else(|| crl.issuer.rfc4514.clone()),
             BlockPayload::Key(k) => k.short_label.clone(),
             BlockPayload::Cms(cms) => cms.content_type_name.clone(),
+            BlockPayload::Pfx(pfx) => {
+                if let Some(first_cert) = pfx.certs.first() {
+                    first_cert
+                        .friendly_name
+                        .clone()
+                        .unwrap_or_else(|| first_cert.info.common_name.clone())
+                } else {
+                    "PKCS#12 / PFX Keystore".into()
+                }
+            }
             BlockPayload::SshPublicKey(s) => {
                 if s.comment.is_empty() { s.key_type.clone() } else { s.comment.clone() }
             }
@@ -156,6 +168,7 @@ impl DecodedBlock {
             BlockPayload::Cms(cms) => {
                 format!("{} certs · {} signers", cms.embedded_certs.len(), cms.signer_count)
             }
+            BlockPayload::Pfx(pfx) => pfx.summary_badge(),
             BlockPayload::SshPublicKey(s) => s.key_type.clone(),
             BlockPayload::Unknown(u) => format!("{} bytes", u.byte_len),
             BlockPayload::Error(e) => e.clone(),
@@ -199,6 +212,17 @@ impl DecodedBlock {
                 KeyCategory::Parameters => BlockHealth::Neutral,
             },
             BlockPayload::Cms(_) | BlockPayload::SshPublicKey(_) => BlockHealth::Good,
+            BlockPayload::Pfx(pfx) => {
+                if pfx.mac_status == PfxMacStatus::InvalidPassword {
+                    BlockHealth::Error
+                } else if pfx.password_required
+                    || pfx.diagnostics.iter().any(|d| d.severity == DiagSeverity::Warning)
+                {
+                    BlockHealth::Warning
+                } else {
+                    BlockHealth::Good
+                }
+            }
             BlockPayload::Unknown(_) => BlockHealth::Neutral,
             BlockPayload::Error(_) => BlockHealth::Error,
         }
@@ -221,6 +245,7 @@ impl DecodedBlock {
             BlockPayload::Crl(c) => Some(&c.fingerprints),
             BlockPayload::Key(k) => Some(&k.fingerprints),
             BlockPayload::Cms(c) => Some(&c.fingerprints),
+            BlockPayload::Pfx(p) => Some(&p.fingerprints),
             BlockPayload::Unknown(u) => Some(&u.fingerprints),
             _ => None,
         }
@@ -233,6 +258,7 @@ impl DecodedBlock {
             BlockPayload::Crl(c) => &c.diagnostics,
             BlockPayload::Key(k) => &k.diagnostics,
             BlockPayload::Cms(c) => &c.diagnostics,
+            BlockPayload::Pfx(p) => &p.diagnostics,
             _ => &[],
         }
     }
@@ -377,10 +403,10 @@ pub fn detect_der_label(der: &[u8]) -> &'static str {
     if decode_key_block("RSA PUBLIC KEY", der, &[]).is_ok() {
         return "RSA PUBLIC KEY";
     }
-    if let Ok(cms) = decode_cms_or_pkcs7(der) {
-        if cms.container_kind.contains("12") {
-            return "PKCS12";
-        }
+    if looks_like_pfx(der) {
+        return "PKCS12";
+    }
+    if decode_cms_or_pkcs7(der).is_ok() {
         return "PKCS7";
     }
     "ASN1 DER"
@@ -437,10 +463,22 @@ fn decode_raw_pem_block(rb: RawPemBlock) -> DecodedBlock {
             Ok(k) => BlockPayload::Key(Box::new(k)),
             Err(e) => fallback_unknown(&rb.label, &rb.der, e),
         },
-        "PKCS7" | "CMS" | "PKCS12" => match decode_cms_or_pkcs7(&rb.der) {
-            Ok(c) => BlockPayload::Cms(Box::new(c)),
+        "PKCS12" | "PFX" => match decode_pfx(&rb.der, None) {
+            Ok(p) => BlockPayload::Pfx(Box::new(p)),
             Err(e) => fallback_unknown(&rb.label, &rb.der, e),
         },
+        "PKCS7" | "CMS" => {
+            if looks_like_pfx(&rb.der)
+                && let Ok(p) = decode_pfx(&rb.der, None)
+            {
+                BlockPayload::Pfx(Box::new(p))
+            } else {
+                match decode_cms_or_pkcs7(&rb.der) {
+                    Ok(c) => BlockPayload::Cms(Box::new(c)),
+                    Err(e) => fallback_unknown(&rb.label, &rb.der, e),
+                }
+            }
+        }
         _ => {
             // Try auto-probing even for non-standard PEM labels!
             if let Ok(c) = decode_certificate(&rb.der) {
@@ -449,6 +487,10 @@ fn decode_raw_pem_block(rb: RawPemBlock) -> DecodedBlock {
                 BlockPayload::Csr(Box::new(c))
             } else if let Ok(c) = decode_crl(&rb.der) {
                 BlockPayload::Crl(Box::new(c))
+            } else if looks_like_pfx(&rb.der)
+                && let Ok(p) = decode_pfx(&rb.der, None)
+            {
+                BlockPayload::Pfx(Box::new(p))
             } else if let Ok(c) = decode_cms_or_pkcs7(&rb.der) {
                 BlockPayload::Cms(Box::new(c))
             } else {

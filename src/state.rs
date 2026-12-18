@@ -8,6 +8,7 @@ use rune::{TextEdit, Tx};
 
 use crate::decoder::chain::reorder_blocks_leaf_to_root;
 use crate::decoder::pem::encode_pem;
+use crate::decoder::pfx::{DecodedPfx, decode_pfx, looks_like_pfx};
 use crate::decoder::samples::SamplePreset;
 use crate::decoder::{BlockPayload, DecodedBlock, Document};
 
@@ -47,6 +48,19 @@ impl InspectorTab {
     }
 }
 
+/// Active PKCS#12 / PFX container session (keeps raw PFX bytes & unlock state
+/// so users can enter a password, inspect the raw container, or view extracted PEM).
+pub struct PfxSession {
+    pub source_name: String,
+    pub raw_bytes: Vec<u8>,
+    pub decoded: DecodedPfx,
+    pub viewing_raw: bool,
+    pub prompt_open: bool,
+    pub password_input: TextEdit,
+    pub show_password: bool,
+    pub error: Option<String>,
+}
+
 pub struct AppState {
     /// Editable PEM source text on the left pane.
     pub editor: TextEdit,
@@ -58,6 +72,14 @@ pub struct AppState {
     pub tab: InspectorTab,
     /// Active sample preset (None if user opened a file or edited text).
     pub active_sample: Option<SamplePreset>,
+    /// Active PKCS#12 / PFX file session, if a `.pfx` / `.p12` was loaded.
+    pub pfx_session: Option<PfxSession>,
+    /// Inline password input for pasted `-----BEGIN PKCS12-----` blocks.
+    pub inline_pfx_password: TextEdit,
+    /// Toggle password visibility for pasted `-----BEGIN PKCS12-----` blocks.
+    pub inline_pfx_show_password: bool,
+    /// Inline unlock error for pasted `-----BEGIN PKCS12-----` blocks.
+    pub inline_pfx_error: Option<String>,
     /// Left/right split pane ratio.
     pub split_ratio: f32,
     /// Dark mode toggle (default: true).
@@ -92,6 +114,10 @@ impl AppState {
             selected_block: 0,
             tab: InspectorTab::Overview,
             active_sample: Some(preset),
+            pfx_session: None,
+            inline_pfx_password: TextEdit::default(),
+            inline_pfx_show_password: false,
+            inline_pfx_error: None,
             split_ratio: 0.41,
             dark: true,
             wrap_pem: false,
@@ -113,6 +139,8 @@ impl AppState {
         self.editor.set_caret(0);
         self.doc = Document::parse_text(preset.filename(), &text, false);
         self.active_sample = Some(preset);
+        self.pfx_session = None;
+        self.inline_pfx_error = None;
         self.selected_block = 0;
         self.reveal_secrets = false;
         self.doc_rev = self.doc_rev.wrapping_add(1);
@@ -128,6 +156,10 @@ impl AppState {
             .to_owned();
         match std::fs::read(path) {
             Ok(bytes) => {
+                if looks_like_pfx(&bytes) {
+                    self.load_pfx_bytes(name, bytes);
+                    return;
+                }
                 let (text, doc) = Document::from_file_bytes(&name, &bytes);
                 let count = doc.blocks.len();
                 let was_der = doc.imported_from_der;
@@ -135,6 +167,8 @@ impl AppState {
                 self.editor.set_caret(0);
                 self.doc = doc;
                 self.active_sample = None;
+                self.pfx_session = None;
+                self.inline_pfx_error = None;
                 self.selected_block = 0;
                 self.reveal_secrets = false;
                 self.doc_rev = self.doc_rev.wrapping_add(1);
@@ -151,6 +185,248 @@ impl AppState {
             Err(e) => {
                 self.notify(format!("Failed to read `{name}`: {e}"));
             }
+        }
+    }
+
+    pub fn load_pfx_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        match decode_pfx(&bytes, None) {
+            Ok(decoded) => {
+                let has_items = !decoded.certs.is_empty()
+                    || !decoded.keys.is_empty()
+                    || !decoded.crls.is_empty();
+                let summary = decoded.summary_badge();
+                let mac_label = decoded.mac_status.label();
+
+                if decoded.unlocked && has_items {
+                    let pem = format!(
+                        "# Unlocked from PKCS#12 / PFX ({name}, {} bytes · {mac_label})\n{}",
+                        bytes.len(),
+                        decoded.to_pem_bundle(true)
+                    );
+                    self.editor = TextEdit::new(&pem);
+                    self.editor.set_caret(0);
+                    self.doc = Document::parse_text(&name, &pem, true);
+                    self.active_sample = None;
+                    self.selected_block = 0;
+                    self.reveal_secrets = false;
+                    self.doc_rev = self.doc_rev.wrapping_add(1);
+                    self.init_default_expansions();
+                    self.pfx_session = Some(PfxSession {
+                        source_name: name.clone(),
+                        raw_bytes: bytes,
+                        decoded,
+                        viewing_raw: false,
+                        prompt_open: false,
+                        password_input: TextEdit::default(),
+                        show_password: false,
+                        error: None,
+                    });
+                    self.notify(format!("Unlocked PFX `{name}` ({summary} · {mac_label})"));
+                } else {
+                    let needs_pw = decoded.password_required;
+                    let pem_text = format!(
+                        "# Binary PKCS#12 / PFX ({name}, {} bytes)\n{}",
+                        bytes.len(),
+                        encode_pem("PKCS12", &bytes)
+                    );
+                    self.editor = TextEdit::new(&pem_text);
+                    self.editor.set_caret(0);
+                    self.doc = Document::parse_text(&name, &pem_text, true);
+                    self.active_sample = None;
+                    self.selected_block = 0;
+                    self.reveal_secrets = false;
+                    self.doc_rev = self.doc_rev.wrapping_add(1);
+                    self.init_default_expansions();
+                    self.pfx_session = Some(PfxSession {
+                        source_name: name.clone(),
+                        raw_bytes: bytes,
+                        decoded,
+                        viewing_raw: true,
+                        prompt_open: needs_pw,
+                        password_input: TextEdit::default(),
+                        show_password: false,
+                        error: None,
+                    });
+                    if needs_pw {
+                        self.notify(format!("`{name}` is password-protected — enter PFX password to unlock"));
+                    } else {
+                        self.notify(format!("Loaded PFX container `{name}`"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.notify(format!("Failed to parse PFX `{name}`: {e}"));
+            }
+        }
+    }
+
+    pub fn submit_pfx_password(&mut self) {
+        if let Some(session) = &mut self.pfx_session {
+            let pw = session.password_input.text.clone();
+            match decode_pfx(&session.raw_bytes, Some(&pw)) {
+                Ok(unlocked) => {
+                    let name = session.source_name.clone();
+                    let raw_len = session.raw_bytes.len();
+                    let summary = unlocked.summary_badge();
+                    let mac_label = unlocked.mac_status.label();
+                    let pem = format!(
+                        "# Unlocked from PKCS#12 / PFX ({name}, {raw_len} bytes · {mac_label})\n{}",
+                        unlocked.to_pem_bundle(true)
+                    );
+                    session.decoded = unlocked;
+                    session.viewing_raw = false;
+                    session.prompt_open = false;
+                    session.password_input = TextEdit::default();
+                    session.show_password = false;
+                    session.error = None;
+
+                    self.editor = TextEdit::new(&pem);
+                    self.editor.set_caret(0);
+                    self.doc = Document::parse_text(&name, &pem, true);
+                    self.active_sample = None;
+                    self.selected_block = 0;
+                    self.reveal_secrets = false;
+                    self.doc_rev = self.doc_rev.wrapping_add(1);
+                    self.init_default_expansions();
+                    self.notify(format!("Unlocked PFX `{name}` ({summary} · {mac_label})"));
+                }
+                Err(err) => {
+                    session.error = Some(err);
+                }
+            }
+            return;
+        }
+
+        // Fallback: user pasted a `-----BEGIN PKCS12-----` block directly in the PEM editor!
+        let Some(blk_der) = self
+            .current_block()
+            .filter(|b| matches!(b.payload, BlockPayload::Pfx(_)))
+            .map(|b| b.der.clone())
+        else {
+            return;
+        };
+        let pw = self.inline_pfx_password.text.clone();
+        match decode_pfx(&blk_der, Some(&pw)) {
+            Ok(unlocked) => {
+                let name = self.doc.source_name.clone();
+                let summary = unlocked.summary_badge();
+                let mac_label = unlocked.mac_status.label();
+                let pem = format!(
+                    "# Unlocked from PKCS#12 / PFX ({name}, {} bytes · {mac_label})\n{}",
+                    blk_der.len(),
+                    unlocked.to_pem_bundle(true)
+                );
+                self.inline_pfx_password = TextEdit::default();
+                self.inline_pfx_show_password = false;
+                self.inline_pfx_error = None;
+                self.pfx_session = Some(PfxSession {
+                    source_name: name.clone(),
+                    raw_bytes: blk_der,
+                    decoded: unlocked,
+                    viewing_raw: false,
+                    prompt_open: false,
+                    password_input: TextEdit::default(),
+                    show_password: false,
+                    error: None,
+                });
+                self.editor = TextEdit::new(&pem);
+                self.editor.set_caret(0);
+                self.doc = Document::parse_text(&name, &pem, true);
+                self.active_sample = None;
+                self.selected_block = 0;
+                self.reveal_secrets = false;
+                self.doc_rev = self.doc_rev.wrapping_add(1);
+                self.init_default_expansions();
+                self.notify(format!("Unlocked PFX ({summary} · {mac_label})"));
+            }
+            Err(err) => {
+                self.inline_pfx_error = Some(err);
+            }
+        }
+    }
+
+    pub fn dismiss_pfx_prompt(&mut self) {
+        if let Some(session) = &mut self.pfx_session {
+            session.prompt_open = false;
+        }
+    }
+
+    pub fn extract_pfx_to_pem(&mut self, include_private_keys: bool) {
+        if let Some(session) = &mut self.pfx_session {
+            if !session.decoded.unlocked {
+                session.prompt_open = true;
+                return;
+            }
+            let name = session.source_name.clone();
+            let raw_len = session.raw_bytes.len();
+            let mac_label = session.decoded.mac_status.label();
+            let pem = format!(
+                "# Unlocked from PKCS#12 / PFX ({name}, {raw_len} bytes · {mac_label})\n{}",
+                session.decoded.to_pem_bundle(include_private_keys)
+            );
+            session.viewing_raw = false;
+            self.editor = TextEdit::new(&pem);
+            self.editor.set_caret(0);
+            self.doc = Document::parse_text(&name, &pem, true);
+            self.selected_block = 0;
+            self.reveal_secrets = false;
+            self.doc_rev = self.doc_rev.wrapping_add(1);
+            self.init_default_expansions();
+            let label = if include_private_keys {
+                "certificates & private keys"
+            } else {
+                "certificates only"
+            };
+            self.notify(format!("Extracted PFX {label} to PEM"));
+            return;
+        }
+
+        let Some(pem) = self.current_block().and_then(|b| match &b.payload {
+            BlockPayload::Pfx(p) if p.unlocked => Some(p.to_pem_bundle(include_private_keys)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let name = self.doc.source_name.clone();
+        self.editor = TextEdit::new(&pem);
+        self.editor.set_caret(0);
+        self.doc = Document::parse_text(name, &pem, true);
+        self.active_sample = None;
+        self.selected_block = 0;
+        self.reveal_secrets = false;
+        self.doc_rev = self.doc_rev.wrapping_add(1);
+        self.init_default_expansions();
+        self.notify("Extracted PFX items to PEM");
+    }
+
+    pub fn toggle_pfx_raw_view(&mut self) {
+        let Some(session) = &mut self.pfx_session else { return };
+        if session.viewing_raw {
+            if session.decoded.unlocked {
+                self.extract_pfx_to_pem(true);
+            } else {
+                session.prompt_open = true;
+            }
+        } else {
+            let name = session.source_name.clone();
+            let pem_text = format!(
+                "# Binary PKCS#12 / PFX ({name}, {} bytes)\n{}",
+                session.raw_bytes.len(),
+                encode_pem("PKCS12", &session.raw_bytes)
+            );
+            session.viewing_raw = true;
+            let mut doc = Document::parse_text(&name, &pem_text, true);
+            // Preserve the unlocked DecodedPfx payload inside block 0 so the container inspector shows all decrypted bags!
+            if let Some(blk) = doc.blocks.first_mut() {
+                blk.payload = BlockPayload::Pfx(Box::new(session.decoded.clone()));
+            }
+            self.editor = TextEdit::new(&pem_text);
+            self.editor.set_caret(0);
+            self.doc = doc;
+            self.selected_block = 0;
+            self.reveal_secrets = false;
+            self.doc_rev = self.doc_rev.wrapping_add(1);
+            self.init_default_expansions();
         }
     }
 
@@ -185,6 +461,8 @@ impl AppState {
             self.editor.set_caret(0);
             self.doc = Document::parse_text(title, &combined, false);
             self.active_sample = None;
+            self.pfx_session = None;
+            self.inline_pfx_error = None;
             self.selected_block = 0;
             self.reveal_secrets = false;
             self.doc_rev = self.doc_rev.wrapping_add(1);
@@ -276,9 +554,12 @@ impl AppState {
         self.editor = TextEdit::new("");
         self.doc = Document::parse_text("Untitled.pem", "", false);
         self.active_sample = None;
+        self.pfx_session = None;
+        self.inline_pfx_password = TextEdit::default();
+        self.inline_pfx_error = None;
         self.selected_block = 0;
         self.doc_rev = self.doc_rev.wrapping_add(1);
-        self.notify("Cleared editor — paste PEM or drop any cert/key/DER file");
+        self.notify("Cleared editor — paste PEM or drop any cert/key/DER/PFX file");
     }
 
     pub fn copy_text(&mut self, tx: &mut Tx, label: &str, value: impl Into<String>) {

@@ -9,10 +9,10 @@ pub mod inspector;
 pub mod pem_pane;
 
 use rune::color::hex;
-use rune::{Color, Cx, El, FileDialogOptions, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, El, FileDialogOptions, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed,
-    SplitPane, root,
+    Button, ButtonVariant, Callout, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
+    PaletteSeed, SplitPane, TextInput, root,
 };
 
 pub fn sized(s: TextStyle, size: f32) -> TextStyle {
@@ -168,12 +168,104 @@ pub fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Supports .pem, .crt, .cer, .der, .key, .csr, .crl, .p7b, .p7c, .pfx, .pub")
+                            text("Supports .pem, .crt, .cer, .der, .pfx, .p12, .key, .csr, .crl, .p7b, .p7c, .pub")
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
                         ),
                 ),
         );
+    }
+
+    // PFX / PKCS#12 Password Unlock Modal Dialog
+    if let Some(pfx) = &s.pfx_session
+        && pfx.prompt_open
+    {
+        let mut pw_input = TextInput::new(&pfx.password_input)
+            .placeholder("Enter PFX password...")
+            .label("PFX Password")
+            .width(None)
+            .leading_icon(&icons::LOCK)
+            .on_edit(|st: &mut AppState| &mut st.pfx_session.as_mut().unwrap().password_input)
+            .on_key_preview(|st: &mut AppState, ev: &KeyEvent, _| {
+                if ev.key == Key::Enter {
+                    st.submit_pfx_password();
+                    return true;
+                }
+                false
+            });
+        if !pfx.show_password {
+            pw_input = pw_input.secure();
+        }
+        if pfx.error.is_some() {
+            pw_input = pw_input.invalid(true);
+        }
+
+        let mut modal_body = col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(pw_input.build(&k).key("pfx-modal-password").grow(1.0).min_w(0.0))
+                    .child(
+                        IconButton::new(if pfx.show_password { &icons::EYE_OFF } else { &icons::EYE })
+                            .variant(IconButtonVariant::GhostMuted)
+                            .help(if pfx.show_password { "Hide password" } else { "Show password" })
+                            .on_press(|st: &mut AppState| {
+                                if let Some(sess) = &mut st.pfx_session {
+                                    sess.show_password = !sess.show_password;
+                                }
+                            })
+                            .build(&k)
+                            .key("btn-pfx-modal-eye"),
+                    ),
+            );
+
+        if let Some(err) = &pfx.error {
+            modal_body = modal_body.child(
+                Callout::danger()
+                    .title("Invalid Password")
+                    .description(err.clone())
+                    .build(&k),
+            );
+        }
+
+        let actions = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new("Inspect Raw Container")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.dismiss_pfx_prompt())
+                    .build(&k)
+                    .key("btn-pfx-modal-cancel"),
+            )
+            .child(spacer())
+            .child(
+                Button::new("Unlock PFX")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::KEY)
+                    .on_press(|st: &mut AppState| st.submit_pfx_password())
+                    .build(&k)
+                    .key("btn-pfx-modal-unlock"),
+            );
+
+        modal_body = modal_body.child(actions);
+
+        Dialog::new("pfx-unlock", format!("Unlock {}", pfx.source_name))
+            .open(true)
+            .width(460.0)
+            .fit()
+            .body_padded(true)
+            .description("Enter the PKCS#12 / PFX password to verify integrity and decrypt embedded certificates and private keys locally.")
+            .child(modal_body)
+            .on_close(|st: &mut AppState| st.dismiss_pfx_prompt())
+            .build(&k, &mut layer);
     }
 
     // Floating status toast at bottom-right
@@ -340,9 +432,17 @@ fn build_header(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
 }
 
 pub fn open_file_dialog(tx: &mut Tx) {
+    let opts = FileDialogOptions::new()
+        .filter(
+            "Certificates, Keys & PFX (*.pem, *.crt, *.cer, *.der, *.pfx, *.p12, *.key, *.csr, *.crl, *.p7b)",
+            &["pem", "crt", "cer", "der", "pfx", "p12", "key", "csr", "crl", "p7b", "p7c", "pub"],
+        )
+        .filter("PKCS#12 / PFX Keystores (*.pfx, *.p12)", &["pfx", "p12"])
+        .filter("PEM & X.509 Certificates (*.pem, *.crt, *.cer, *.der)", &["pem", "crt", "cer", "der"])
+        .filter("All Files (*.*)", &["*"]);
     let opts = FileDialogOptions {
-        title: "Open PEM / CRT / DER / Key / CSR / CRL / P7B / PFX".into(),
-        ..Default::default()
+        title: "Open PEM / CRT / DER / PFX / Key / CSR / CRL / P7B".into(),
+        ..opts
     };
     tx.open_files(opts, |s: &mut AppState, res, _| match res {
         Ok(Some(files)) => s.load_multiple_files(&files),

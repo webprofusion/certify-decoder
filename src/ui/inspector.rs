@@ -1,14 +1,15 @@
 //! Right pane: Hero Summary Card + View Mode Tabs + Deep Cryptographic Overview Inspector.
 
-use rune::{Color, Cursor, El, FileDialogOptions, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cursor, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, ScrollBar,
-    SegmentedControl,
+    SegmentedControl, TextInput,
 };
 
 use crate::decoder::chain::SigVerifyStatus;
 use crate::decoder::cms::DecodedCms;
 use crate::decoder::keys::{DecodedKey, KeyCategory};
+use crate::decoder::pfx::{DecodedPfx, PfxMacStatus};
 use crate::decoder::x509_cert::{
     DecodedCert, DecodedExtension, DiagSeverity, Diagnostic, DistinguishedName, Fingerprints,
     PublicKeySummary, SanEntry, ValidityStatus,
@@ -93,6 +94,8 @@ fn build_hero_summary(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColor
         BlockPayload::Key(key) if key.is_encrypted => &icons::LOCK,
         BlockPayload::Key(_) => &icons::KEY,
         BlockPayload::Cms(_) => &icons::CHAIN_LINK,
+        BlockPayload::Pfx(p) if !p.unlocked => &icons::LOCK,
+        BlockPayload::Pfx(_) => &icons::SHIELD_CHECK,
         BlockPayload::SshPublicKey(_) => &icons::KEY,
         BlockPayload::Unknown(_) => &icons::BINARY_HEX,
         BlockPayload::Error(_) => &icons::SHIELD_ALERT,
@@ -121,6 +124,17 @@ fn build_hero_summary(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColor
             KeyCategory::Parameters => ("Domain Parameters".into(), k.c.text_muted),
         },
         BlockPayload::Cms(cms) => (format!("{} Embedded Certs", cms.embedded_certs.len()), tc.indigo),
+        BlockPayload::Pfx(pfx) => {
+            if pfx.unlocked {
+                let col = match pfx.mac_status {
+                    PfxMacStatus::Verified => tc.emerald,
+                    _ => tc.amber,
+                };
+                (format!("{} · {}", pfx.summary_badge(), pfx.mac_status.label()), col)
+            } else {
+                (pfx.mac_status.label().into(), tc.amber)
+            }
+        }
         BlockPayload::SshPublicKey(_) => ("OpenSSH Public Key".into(), tc.sky),
         BlockPayload::Unknown(_) => (format!("{} bytes DER", blk.byte_len), tc.amber),
         BlockPayload::Error(_) => ("Parse Error".into(), tc.coral),
@@ -482,6 +496,9 @@ fn overview_view(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColors) ->
         }
         BlockPayload::Cms(cms) => {
             stack = append_cms_sections(stack, cms, k, tc);
+        }
+        BlockPayload::Pfx(pfx) => {
+            stack = append_pfx_sections(stack, s, pfx, k, tc);
         }
         BlockPayload::SshPublicKey(ssh) => {
             stack = stack.child(section_card(
@@ -851,6 +868,251 @@ fn append_cms_sections(mut stack: El, cms: &DecodedCms, k: &Kit, tc: &ThemeColor
     }
 
     stack = stack.child(fingerprints_card(&cms.fingerprints, None, None, k, tc));
+    stack
+}
+
+fn append_pfx_sections(
+    mut stack: El,
+    s: &AppState,
+    pfx: &DecodedPfx,
+    k: &Kit,
+    tc: &ThemeColors,
+) -> El {
+    // 1. Inline Unlock Card when locked
+    if !pfx.unlocked {
+        let has_session = s.pfx_session.is_some();
+        let (pw_edit, show_pw, err_msg) = if let Some(sess) = &s.pfx_session {
+            (&sess.password_input, sess.show_password, sess.error.as_deref())
+        } else {
+            (&s.inline_pfx_password, s.inline_pfx_show_password, s.inline_pfx_error.as_deref())
+        };
+
+        let mut ti = TextInput::new(pw_edit)
+            .placeholder("Enter PFX / PKCS#12 password (leave blank for empty password)...")
+            .label("PFX password")
+            .width(None)
+            .leading_icon(&icons::LOCK)
+            .on_edit(move |st: &mut AppState| {
+                if has_session
+                    && let Some(sess) = &mut st.pfx_session
+                {
+                    &mut sess.password_input
+                } else {
+                    &mut st.inline_pfx_password
+                }
+            })
+            .on_key_preview(|st: &mut AppState, ev: &KeyEvent, _| {
+                if ev.key == Key::Enter {
+                    st.submit_pfx_password();
+                    return true;
+                }
+                false
+            });
+        if !show_pw {
+            ti = ti.secure();
+        }
+        if err_msg.is_some() {
+            ti = ti.invalid(true);
+        }
+
+        let mut unlock_body = col()
+            .w_full()
+            .gap(10.0)
+            .child(
+                text("This PKCS#12 / PFX archive is encrypted. Enter its password to verify the integrity MAC and decrypt embedded certificates & private keys locally (nothing leaves your machine).")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(ti.build(k).key("pfx-inline-password").grow(1.0).min_w(0.0))
+                    .child(
+                        Button::new(if show_pw { "Hide" } else { "Show" })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .icon(if show_pw { &icons::EYE_OFF } else { &icons::EYE })
+                            .on_press(move |st: &mut AppState| {
+                                if let Some(sess) = &mut st.pfx_session {
+                                    sess.show_password = !sess.show_password;
+                                } else {
+                                    st.inline_pfx_show_password = !st.inline_pfx_show_password;
+                                }
+                            })
+                            .build(k)
+                            .key("btn-pfx-inline-show"),
+                    )
+                    .child(
+                        Button::new("Unlock PFX")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::KEY)
+                            .on_press(|st: &mut AppState| st.submit_pfx_password())
+                            .build(k)
+                            .key("btn-pfx-inline-unlock"),
+                    ),
+            );
+
+        if let Some(err) = err_msg {
+            unlock_body = unlock_body.child(
+                Callout::danger()
+                    .title("Unable to Unlock PFX")
+                    .description(err.to_owned())
+                    .build(k),
+            );
+        }
+
+        stack = stack.child(section_card(
+            "UNLOCK PKCS#12 / PFX KEYSTORE",
+            Some("Encrypted"),
+            unlock_body,
+            k,
+        ));
+    }
+
+    // 2. Container metadata
+    stack = stack.child(section_card(
+        "PKCS#12 / PFX CONTAINER",
+        Some(pfx.mac_status.label()),
+        kv_table(&pfx.details, k, tc),
+        k,
+    ));
+
+    // 3. Embedded certificates + Extract buttons (when unlocked)
+    if pfx.unlocked && (!pfx.certs.is_empty() || !pfx.keys.is_empty() || !pfx.crls.is_empty()) {
+        let mut actions = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                text("Inspect all decrypted certificates, private keys, and chain verification in the PEM editor:")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .grow(1.0),
+            )
+            .child(
+                Button::new("Extract All to PEM")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.extract_pfx_to_pem(true))
+                    .build(k)
+                    .key("btn-pfx-extract-all"),
+            );
+        if !pfx.certs.is_empty() && !pfx.keys.is_empty() {
+            actions = actions.child(
+                Button::new("Certs Only")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|st: &mut AppState| st.extract_pfx_to_pem(false))
+                    .build(k)
+                    .key("btn-pfx-extract-certs"),
+            );
+        }
+
+        let mut list = col().w_full().gap(6.0).child(actions);
+
+        for (i, c) in pfx.certs.iter().enumerate() {
+            let mut title_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&c.info.common_name)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .truncate(),
+                );
+            if let Some(fn_name) = &c.friendly_name
+                && fn_name != &c.info.common_name
+            {
+                title_col = title_col.child(
+                    text(format!("Friendly Name: {fn_name}"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .truncate(),
+                );
+            }
+            list = list.child(
+                row()
+                    .key(format!("pfx-cert-{i}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_02.alpha(0.65))
+                    .child(pill_badge(&c.info.role, tc.cyan, tc.cyan.alpha(0.16), k))
+                    .child(title_col)
+                    .child(text(&c.info.validity_summary).font(k.ty.small).color(k.c.text_muted)),
+            );
+        }
+
+        for (i, key) in pfx.keys.iter().enumerate() {
+            let mut meta_parts = Vec::new();
+            if let Some(fn_name) = &key.friendly_name {
+                meta_parts.push(fn_name.clone());
+            }
+            if let Some(enc) = &key.encryption_info {
+                meta_parts.push(enc.clone());
+            }
+            if let Some(csp) = &key.csp_name {
+                meta_parts.push(csp.clone());
+            }
+            let meta = meta_parts.join(" · ");
+            let mut key_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(&key.label).font(k.ty.ui_medium).color(k.c.text_base).truncate());
+            if !meta.is_empty() {
+                key_col = key_col.child(text(meta).font(k.ty.small).color(k.c.text_faint).truncate());
+            }
+            list = list.child(
+                row()
+                    .key(format!("pfx-key-{i}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_02.alpha(0.65))
+                    .child(pill_badge("Private Key", tc.violet, tc.violet.alpha(0.16), k))
+                    .child(key_col),
+            );
+        }
+
+        for (i, crl) in pfx.crls.iter().enumerate() {
+            list = list.child(
+                row()
+                    .key(format!("pfx-crl-{i}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_02.alpha(0.65))
+                    .child(pill_badge("CRL", tc.orange, tc.orange.alpha(0.16), k))
+                    .child(text(&crl.issuer).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0))
+                    .child(
+                        text(format!("{} revoked", crl.revoked_count))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+
+        let badge = pfx.summary_badge();
+        stack = stack.child(section_card("DECRYPTED PFX SAFE BAGS", Some(&badge), list, k));
+    }
+
+    stack = stack.child(fingerprints_card(&pfx.fingerprints, None, None, k, tc));
     stack
 }
 

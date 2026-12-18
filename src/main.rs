@@ -4,6 +4,7 @@
 //! Render headless PNG: `cargo run -- --snap out.png --size 1440x900 --scale 2`
 //! Available scenes: `default`, `light`, `chain`, `asn1`, `hex`, `key`, `audit`, `crl`
 
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 mod decoder;
@@ -19,13 +20,14 @@ use crate::state::{AppState, InspectorTab};
 
 fn init_state() -> AppState {
     let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
-    // Support launching with a file path argument (`certify-decoder path/to/cert.pem`)
-    for arg in rune::extra_args() {
-        let p = PathBuf::from(&arg);
-        if p.is_file() {
-            state.load_file_path(&p);
-            break;
-        }
+    // Support launching with one or more file path arguments (`certify-decoder path/to/cert.pem`)
+    let file_args: Vec<PathBuf> = rune::extra_args()
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if !file_args.is_empty() {
+        state.load_multiple_files(&file_args);
     }
     state
 }
@@ -129,5 +131,55 @@ mod ui_tests {
         }
         rt.update(|s, _| s.dark = false);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn ui_pfx_password_prompt_unlock_and_raw_container_toggle() {
+        use crate::decoder::Document;
+        use crate::decoder::pfx::test_helpers::build_modern_pfx;
+
+        let sample = Document::parse_text("s.pem", &SamplePreset::TlsFullChain.build(), false);
+        let pfx = build_modern_pfx(
+            &[
+                (&sample.blocks[0].der, "Acme Leaf"),
+                (&sample.blocks[1].der, "Acme Intermediate"),
+            ],
+            &sample.blocks[3].der,
+            "hunter2",
+            false,
+        );
+
+        let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
+        state.load_pfx_bytes("server.pfx".into(), pfx);
+        assert!(state.pfx_session.as_ref().is_some_and(|p| p.prompt_open && !p.decoded.unlocked));
+
+        let mut rt = Runtime::new(state, ui::view, (1420.0, 880.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("btn-pfx-modal-unlock").is_some());
+
+        // Wrong password keeps modal open and records error
+        rt.update(|s, _| {
+            s.pfx_session.as_mut().unwrap().password_input = rune::TextEdit::new("wrong");
+            s.submit_pfx_password();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.pfx_session.as_ref().unwrap().error.is_some());
+        assert!(rt.state.pfx_session.as_ref().unwrap().prompt_open);
+
+        // Correct password unlocks and populates certs + matching key!
+        rt.update(|s, _| {
+            s.pfx_session.as_mut().unwrap().password_input = rune::TextEdit::new("hunter2");
+            s.submit_pfx_password();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.pfx_session.as_ref().unwrap().decoded.unlocked);
+        assert!(!rt.state.pfx_session.as_ref().unwrap().prompt_open);
+        assert_eq!(rt.state.doc.blocks.len(), 3); // 2 certs + 1 private key
+        assert_eq!(rt.state.doc.chain.key_matches.len(), 1);
+
+        // Toggle back to Inspect PFX Container and render without panic
+        rt.update(|s, _| s.toggle_pfx_raw_view());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("btn-pfx-extract-all").is_some());
     }
 }

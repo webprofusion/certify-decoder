@@ -61,7 +61,7 @@ fn build_block_strip(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_muted)
                 .child(
-                    text("No PEM blocks detected yet — paste PEM/Base64 below or drop a .pem / .crt / .der / .key file")
+                    text("No PEM blocks detected yet — paste PEM/Base64 below or drop a .pem / .crt / .der / .pfx / .key file")
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap(),
@@ -82,12 +82,68 @@ fn build_block_strip(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
         .child(list)
         .scroll_bar(k);
 
-    col()
+    let mut strip = col()
         .key("block-strip")
         .w_full()
         .fill(tc.strip_bg)
-        .child(header)
-        .child(scroll_list)
+        .child(header);
+
+    // PFX session banner: lets users unlock or toggle between extracted PEM & raw PKCS#12 container
+    if let Some(pfx) = &s.pfx_session {
+        let unlocked = pfx.decoded.unlocked;
+        let pill_col = if unlocked { tc.emerald } else { tc.amber };
+        let status_txt = if unlocked {
+            format!("PFX Unlocked · {} · {}", pfx.decoded.summary_badge(), pfx.decoded.mac_status.label())
+        } else {
+            format!("PFX Locked · {}", pfx.decoded.mac_status.label())
+        };
+        let action_label = if !unlocked {
+            "Unlock PFX"
+        } else if pfx.viewing_raw {
+            "View Extracted PEM"
+        } else {
+            "Inspect PFX Container"
+        };
+        strip = strip.child(
+            row()
+                .key("pfx-session-bar")
+                .w_full()
+                .px(10.0)
+                .pb(7.0)
+                .child(
+                    row()
+                        .w_full()
+                        .px(9.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .fill(pill_col.alpha(if k.dark { 0.12 } else { 0.09 }))
+                        .border(1.0, pill_col.alpha(0.35))
+                        .child(
+                            icon(if unlocked { &icons::SHIELD_CHECK } else { &icons::LOCK }, 13.0)
+                                .color(pill_col),
+                        )
+                        .child(
+                            text(status_txt)
+                                .font(k.ty.small_medium)
+                                .color(pill_col)
+                                .truncate()
+                                .grow(1.0),
+                        )
+                        .child(
+                            Button::new(action_label)
+                                .variant(if unlocked { ButtonVariant::Ghost } else { ButtonVariant::Contrast })
+                                .control_size(ControlSize::Mini)
+                                .on_press(|s: &mut AppState| s.toggle_pfx_raw_view())
+                                .build(k)
+                                .key("btn-pfx-toggle"),
+                        ),
+                ),
+        );
+    }
+
+    strip.child(scroll_list)
 }
 
 fn block_nav_card(blk: &DecodedBlock, selected: bool, k: &Kit, tc: &ThemeColors) -> El {
@@ -290,7 +346,7 @@ fn build_code_editor(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
     let editor = CodeEditor::new(&s.editor)
         .key("pem-code-editor")
         .label("PEM Source Editor")
-        .placeholder("Paste PEM certificates, chains, private keys, CSRs, CRLs, or drop a .pem / .crt / .der file here...")
+        .placeholder("Paste PEM certificates, chains, private keys, CSRs, CRLs, or drop a .pem / .crt / .der / .pfx file here...")
         .plain()
         .line_numbers(true)
         .wrap(s.wrap_pem)
@@ -399,6 +455,13 @@ pub fn block_accent_color(blk: &DecodedBlock, tc: &ThemeColors) -> Color {
             crate::decoder::keys::KeyCategory::Parameters => tc.amber,
         },
         BlockPayload::Cms(_) => tc.indigo,
+        BlockPayload::Pfx(p) => {
+            if p.unlocked {
+                tc.emerald
+            } else {
+                tc.indigo
+            }
+        }
         BlockPayload::SshPublicKey(_) => tc.sky,
         BlockPayload::Unknown(_) => tc.amber,
         BlockPayload::Error(_) => tc.coral,

@@ -217,4 +217,50 @@ mod ui_tests {
         assert!(rt.state.update_dialog_open);
         assert!(rt.find("btn-update-download").is_some());
     }
+
+    #[test]
+    fn ui_left_pem_editor_and_block_strip_scroll_with_wheel() {
+        // Build a bundle with 10 PEM blocks so BOTH block-strip-scroll and pem-editor-scroll overflow!
+        let single = SamplePreset::TlsFullChain.build();
+        let doubled = format!("{single}\n{single}");
+        let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
+        state.editor = rune::TextEdit::new(doubled);
+        state.reparse_editor();
+        assert_eq!(state.doc.blocks.len(), 10);
+
+        let mut rt = Runtime::new(state, ui::view, (1420.0, 880.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // 1. Verify PEM block navigator overflows & scrolls vertically with mouse wheel
+        let (_, strip_max_y) = rt.scroll_max_f64("block-strip-scroll").expect("block-strip-scroll viewport");
+        assert!(strip_max_y > 50.0, "expected block strip vertical overflow, got max_y={strip_max_y}");
+        let (sx, sy) = rt.find("block-strip-scroll").unwrap();
+        rt.wheel_xy(sx, sy, 0.0, -120.0);
+        for i in 1..=10 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let (_, strip_y) = rt.scroll_offset_f64("block-strip-scroll").unwrap();
+        assert!(strip_y > 0.0, "block-strip-scroll must advance on vertical wheel, got {strip_y}");
+
+        // 2. Verify PEM source editor overflows & scrolls vertically with mouse wheel (No Wrap mode)
+        let (_, ed_max_y) = rt.scroll_max_f64("pem-editor-scroll").expect("pem-editor-scroll viewport");
+        assert!(ed_max_y > 100.0, "expected PEM editor vertical overflow, got max_y={ed_max_y}");
+        let (ex, ey) = rt.find("pem-editor-scroll").unwrap();
+        rt.wheel_xy(ex, ey, 0.0, -160.0);
+        for i in 11..=20 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let (_, ed_y) = rt.scroll_offset_f64("pem-editor-scroll").unwrap();
+        assert!(ed_y > 0.0, "pem-editor-scroll must advance on vertical wheel (No Wrap), got {ed_y}");
+
+        // 3. Also verify with Wrap enabled
+        rt.update(|s, _| s.wrap_pem = true);
+        rt.frame(21.0 / 60.0);
+        rt.wheel_xy(ex, ey, 0.0, -160.0);
+        for i in 22..=30 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let (_, ed_y_wrap) = rt.scroll_offset_f64("pem-editor-scroll").unwrap();
+        assert!(ed_y_wrap > ed_y, "pem-editor-scroll must scroll further in Wrap mode: {ed_y_wrap} vs {ed_y}");
+    }
 }

@@ -43,7 +43,7 @@ cargo run -- --snap preview-chain.png --scene chain --size 1420x880 --scale 2
 Builds the release binary and Windows x64 installer (registering **Certify Decoder** in Windows **Open with**, **Default Apps**, and optional default double-click associations for `.pem`, `.crt`, `.cer`, `.der`, `.pfx`, `.p12`, `.csr`, `.crl`, `.p7b`, `.p7c`, `.key`, and `.pub`):
 
 ```powershell
-# Builds target\release\certify-decoder.exe and target\installer\CertifyDecoderSetup-0.1.0-x64.exe
+# Builds target\release\certify-decoder.exe and target\installer\CertifyDecoderSetup-0.2.0-x64.exe
 powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 

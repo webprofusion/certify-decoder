@@ -1,6 +1,6 @@
 [package]
 name = "certify-decoder"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Certify Decoder — High-craft native Rust PEM, CRT, DER, and PKI certificate & key decoder built with Rune"
 license = "MIT"

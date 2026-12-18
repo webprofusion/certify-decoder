@@ -77,8 +77,10 @@ fn build_block_strip(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
     let scroll_list = col()
         .key("block-strip-scroll")
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .max_h(246.0)
-        .scroll(ScrollSpec::default())
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(list)
         .scroll_bar(k);
 
@@ -362,16 +364,26 @@ fn build_code_editor(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
         .on_input_selection(|s: &mut AppState, _| s.sync_selection_from_caret())
         .build(k)
         .w_full()
+        .shrink_by(0.0);
+
+    let scroll = col()
+        .key("pem-editor-scroll")
+        .w_full()
         .grow(1.0)
-        .min_h(0.0);
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(editor)
+        .scroll_bar(k);
 
     col()
         .key("pem-editor-host")
         .w_full()
         .grow(1.0)
+        .shrink()
         .min_h(0.0)
         .fill(tc.editor_bg)
-        .child(editor)
+        .child(scroll)
 }
 
 /// Colorize PEM markers, RFC 1421 headers, comments, and base64 payloads!

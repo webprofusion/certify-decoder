@@ -33,7 +33,7 @@ fi
 
 if [[ -z "$BIN_PATH" ]]; then
     echo "==> Building Certify Decoder v${VERSION} (linux x86_64 release)..."
-    (cd "$REPO_ROOT" && CERTIFY_APP_VERSION="$VERSION" cargo build --release --target x86_64-unknown-linux-gnu)
+    (cd "$REPO_ROOT" && CERTIFY_APP_VERSION="$VERSION" cargo build --release --locked --target x86_64-unknown-linux-gnu)
     BIN_PATH="$REPO_ROOT/target/x86_64-unknown-linux-gnu/release/certify-decoder"
 fi
 
@@ -68,15 +68,15 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         "$DEB_ROOT/DEBIAN" \
         "$DEB_ROOT/usr/bin" \
         "$DEB_ROOT/usr/share/applications" \
-        "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
+        "$DEB_ROOT/usr/share/icons/hicolor/1024x1024/apps" \
         "$DEB_ROOT/usr/share/doc/certify-decoder"
 
     cp "$BIN_PATH" "$DEB_ROOT/usr/bin/certify-decoder"
     chmod 0755 "$DEB_ROOT/usr/bin/certify-decoder"
     cp "$SCRIPT_DIR/certify-decoder.desktop" "$DEB_ROOT/usr/share/applications/certify-decoder.desktop"
     chmod 0644 "$DEB_ROOT/usr/share/applications/certify-decoder.desktop"
-    cp "$REPO_ROOT/assets/certify-decoder-1024.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/certify-decoder.png"
-    chmod 0644 "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/certify-decoder.png"
+    cp "$REPO_ROOT/assets/certify-decoder-1024.png" "$DEB_ROOT/usr/share/icons/hicolor/1024x1024/apps/certify-decoder.png"
+    chmod 0644 "$DEB_ROOT/usr/share/icons/hicolor/1024x1024/apps/certify-decoder.png"
     cp "$REPO_ROOT/LICENSE" "$DEB_ROOT/usr/share/doc/certify-decoder/copyright"
     chmod 0644 "$DEB_ROOT/usr/share/doc/certify-decoder/copyright"
 

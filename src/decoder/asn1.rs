@@ -354,7 +354,10 @@ fn looks_like_complete_tlv(buf: &[u8], start: usize, end: usize) -> bool {
         }
         (2 + n, l)
     };
-    start + hdr + clen == end
+    start
+        .checked_add(hdr)
+        .and_then(|v| v.checked_add(clen))
+        .is_some_and(|total| total == end)
 }
 
 fn universal_tag_name(tag: u32) -> &'static str {
@@ -395,7 +398,7 @@ fn decode_preview(
     }
     if encapsulated {
         let note = if tag == 3 && !content.is_empty() {
-            let bits = (content.len() - 1) * 8 - (content[0] as usize).min(7);
+            let bits = (content.len().saturating_sub(1) * 8).saturating_sub((content[0] as usize).min(7));
             format!("{bits} bits · encapsulates {child_count} elem{}", if child_count == 1 { "" } else { "s" })
         } else {
             format!("{} bytes · encapsulates {child_count} elem{}", content.len(), if child_count == 1 { "" } else { "s" })
@@ -476,42 +479,133 @@ fn decode_preview(
 }
 
 /// Decode BER/DER OID content bytes into dotted notation (e.g. `"1.2.840.113549.1.1.11"`).
+///
+/// Properly handles multi-byte first subidentifiers (e.g. `2.999.*` per X.690 §8.19.4)
+/// and guards against integer overflow on malformed arcs.
 pub fn decode_oid(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    let first = bytes[0];
-    let (arc0, arc1) = if first < 40 {
-        (0u64, first as u64)
-    } else if first < 80 {
-        (1u64, (first - 40) as u64)
-    } else {
-        (2u64, (first - 80) as u64)
-    };
-    let mut out = format!("{arc0}.{arc1}");
-    let mut val = 0u64;
-    for &b in &bytes[1..] {
-        val = (val << 7) | ((b & 0x7F) as u64);
-        if (b & 0x80) == 0 {
-            out.push('.');
-            out.push_str(&val.to_string());
-            val = 0;
+
+    let mut pos = 0usize;
+    let read_subid = |pos: &mut usize| -> Option<u128> {
+        let mut val = 0u128;
+        let mut steps = 0usize;
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            *pos += 1;
+            steps += 1;
+            if steps > 18 {
+                // Exceeds u128 capacity; skip remaining continuation bytes safely
+                while *pos < bytes.len() && (bytes[*pos - 1] & 0x80) != 0 {
+                    *pos += 1;
+                }
+                return None;
+            }
+            val = val.checked_shl(7)? | ((b & 0x7F) as u128);
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
         }
+        None
+    };
+
+    let Some(first_subid) = read_subid(&mut pos) else {
+        return format_hex_compact(bytes, 16);
+    };
+    let (arc0, arc1) = if first_subid < 40 {
+        (0u128, first_subid)
+    } else if first_subid < 80 {
+        (1u128, first_subid - 40)
+    } else {
+        (2u128, first_subid - 80)
+    };
+
+    let mut out = format!("{arc0}.{arc1}");
+    while pos < bytes.len() {
+        let Some(arc) = read_subid(&mut pos) else {
+            break;
+        };
+        out.push('.');
+        out.push_str(&arc.to_string());
     }
     out
 }
 
 fn format_asn1_time(is_utc: bool, raw: &str) -> String {
+    if !raw.is_ascii() {
+        return raw.to_owned();
+    }
     let b = raw.as_bytes();
-    if is_utc && b.len() >= 12 {
+    if is_utc && b.len() >= 12 && b[..12].iter().all(|c| c.is_ascii_digit()) {
         let yy: u32 = raw[0..2].parse().unwrap_or(0);
         let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-        return format!("{year}-{}-{} {}:{}:{} UTC", &raw[2..4], &raw[4..6], &raw[6..8], &raw[8..10], &raw[10..12]);
+        return format!(
+            "{year}-{}-{} {}:{}:{} UTC",
+            &raw[2..4],
+            &raw[4..6],
+            &raw[6..8],
+            &raw[8..10],
+            &raw[10..12]
+        );
     }
-    if !is_utc && b.len() >= 14 {
-        return format!("{}-{}-{} {}:{}:{} UTC", &raw[0..4], &raw[4..6], &raw[6..8], &raw[8..10], &raw[10..12], &raw[12..14]);
+    if !is_utc && b.len() >= 14 && b[..14].iter().all(|c| c.is_ascii_digit()) {
+        return format!(
+            "{}-{}-{} {}:{}:{} UTC",
+            &raw[0..4],
+            &raw[4..6],
+            &raw[6..8],
+            &raw[8..10],
+            &raw[10..12],
+            &raw[12..14]
+        );
     }
     raw.to_owned()
+}
+
+/// Return a sanitized copy of an ASN.1 tree with all non-OID leaf values & raw hex redacted
+/// so diagnostic JSON exports never leak private key scalars, primes, or raw key bytes.
+pub fn redact_asn1_tree(nodes: &[Asn1Node]) -> Vec<Asn1Node> {
+    nodes.iter().map(redact_asn1_node).collect()
+}
+
+fn redact_asn1_node(node: &Asn1Node) -> Asn1Node {
+    let is_safe_tag = node.constructed
+        || (node.tag_class == "UNIVERSAL" && matches!(node.tag_number, 1 | 5 | 6));
+    let value_preview = if is_safe_tag || node.encapsulated {
+        node.value_preview.clone()
+    } else {
+        node.value_preview.as_ref().map(|_| "[REDACTED]".to_owned())
+    };
+    let content_hex = if node.tag_class == "UNIVERSAL" && node.tag_number == 6 {
+        node.content_hex.clone()
+    } else if node.content_hex.is_empty() {
+        String::new()
+    } else {
+        "[REDACTED]".to_owned()
+    };
+    let annotation = if is_safe_tag || node.encapsulated {
+        node.annotation.clone()
+    } else if node.annotation.as_deref().is_some_and(|a| a.starts_with("0x")) {
+        Some("[REDACTED]".to_owned())
+    } else {
+        node.annotation.clone()
+    };
+    Asn1Node {
+        id: node.id.clone(),
+        tag_class: node.tag_class.clone(),
+        tag_name: node.tag_name.clone(),
+        tag_number: node.tag_number,
+        constructed: node.constructed,
+        encapsulated: node.encapsulated,
+        offset: node.offset,
+        header_len: node.header_len,
+        content_len: node.content_len,
+        value_preview,
+        annotation,
+        content_hex,
+        children: redact_asn1_tree(&node.children),
+    }
 }
 
 pub fn format_hex_compact(bytes: &[u8], max_bytes: usize) -> String {

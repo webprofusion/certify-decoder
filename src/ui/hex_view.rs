@@ -3,21 +3,44 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, ScrollBar};
 
 use crate::decoder::DecodedBlock;
 use crate::decoder::asn1::{format_hex_dump, format_hex_plain};
 use crate::state::AppState;
 use crate::ui::{ThemeColors, icons, sized};
 
-pub fn hex_view(blk: &DecodedBlock, k: &Kit, tc: &ThemeColors) -> El {
+pub fn hex_view(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColors) -> El {
+    let is_secret = blk.is_unencrypted_private_key();
+    if is_secret && !s.reveal_secrets {
+        return col()
+            .key("hex-view-masked")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(18.0)
+            .gap(12.0)
+            .child(
+                Callout::warning()
+                    .title("Private Key Raw DER Masked")
+                    .description("Raw DER hex and ASCII bytes for unencrypted private keys are hidden while Reveal Secrets is off.")
+                    .action(
+                        Button::new("Reveal Secrets")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::EYE)
+                            .on_press(|st: &mut AppState| st.reveal_secrets = true)
+                            .build(k)
+                            .key("hex-reveal-secrets"),
+                    )
+                    .build(k),
+            );
+    }
+
     let total_bytes = blk.der.len();
     let max_lines = 512usize;
     let lines = format_hex_dump(&blk.der, max_lines);
     let truncated = total_bytes > max_lines * 16;
-
-    let der_for_hex = blk.der.clone();
-    let der_for_b64 = blk.der.clone();
 
     let toolbar = row()
         .key("hex-toolbar")
@@ -38,24 +61,34 @@ pub fn hex_view(blk: &DecodedBlock, k: &Kit, tc: &ThemeColors) -> El {
         )
         .child(spacer())
         .child(
-            Button::new("Copy Hex")
+            Button::new(if is_secret { "Copy Hex (30s)" } else { "Copy Hex" })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .icon(&icons::COPY)
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                    let h = format_hex_plain(&der_for_hex, der_for_hex.len());
-                    s.copy_text(tx, "raw DER hex", h);
+                    let Some(cur) = s.current_block() else { return };
+                    let h = format_hex_plain(&cur.der, cur.der.len());
+                    if cur.is_unencrypted_private_key() {
+                        s.copy_secret_text(tx, "private key DER hex", h);
+                    } else {
+                        s.copy_text(tx, "raw DER hex", h);
+                    }
                 })
                 .build(k),
         )
         .child(
-            Button::new("Copy Base64")
+            Button::new(if is_secret { "Copy Base64 (30s)" } else { "Copy Base64" })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .icon(&icons::COPY)
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                    let b64 = STANDARD.encode(&der_for_b64);
-                    s.copy_text(tx, "Base64 DER", b64);
+                    let Some(cur) = s.current_block() else { return };
+                    let b64 = STANDARD.encode(&cur.der);
+                    if cur.is_unencrypted_private_key() {
+                        s.copy_secret_text(tx, "private key Base64 DER", b64);
+                    } else {
+                        s.copy_text(tx, "Base64 DER", b64);
+                    }
                 })
                 .build(k),
         );

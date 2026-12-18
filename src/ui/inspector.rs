@@ -17,7 +17,7 @@ use crate::decoder::x509_cert::{
 use crate::decoder::x509_crl::DecodedCrl;
 use crate::decoder::x509_csr::DecodedCsr;
 use crate::decoder::{BlockHealth, BlockPayload, DecodedBlock};
-use crate::state::{AppState, InspectorTab};
+use crate::state::{AppState, InspectorTab, write_file_secure};
 use crate::ui::asn1_view::asn1_view;
 use crate::ui::chain_view::chain_view;
 use crate::ui::hex_view::hex_view;
@@ -36,7 +36,7 @@ pub fn inspector_pane(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
         InspectorTab::Overview => overview_view(s, blk, k, tc),
         InspectorTab::Chain => chain_view(s, k, tc),
         InspectorTab::Asn1 => asn1_view(s, blk, k, tc),
-        InspectorTab::Hex => hex_view(blk, k, tc),
+        InspectorTab::Hex => hex_view(s, blk, k, tc),
     };
 
     col()
@@ -224,7 +224,7 @@ fn build_hero_summary(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColor
                     .w_full()
                     .center_y()
                     .child(
-                        text(format!("Issued {}", &cert.not_before_utc[..10]))
+                        text(format!("Issued {}", cert.not_before_utc.get(..10).unwrap_or(&cert.not_before_utc)))
                             .font(k.ty.small)
                             .color(k.c.text_muted),
                     )
@@ -236,7 +236,7 @@ fn build_hero_summary(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColor
                     )
                     .child(spacer())
                     .child(
-                        text(format!("Expires {}", &cert.not_after_utc[..10]))
+                        text(format!("Expires {}", cert.not_after_utc.get(..10).unwrap_or(&cert.not_after_utc)))
                             .font(k.ty.small_medium)
                             .color(bar_color),
                     ),
@@ -361,53 +361,61 @@ fn build_hero_summary(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColor
         );
     }
 
-    let raw_pem = blk.raw_pem.clone();
-    let is_secret = matches!(&blk.payload, BlockPayload::Key(key) if key.category == KeyCategory::PrivateKey);
+    let is_secret = blk.is_unencrypted_private_key();
     actions = actions.child(
         Button::new(if is_secret { "Copy Key PEM (30s)" } else { "Copy Block PEM" })
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Mini)
             .icon(&icons::COPY)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                if is_secret {
-                    s.copy_secret_text(tx, "private key PEM", raw_pem.clone());
+                let Some(cur) = s.current_block() else { return };
+                let pem = cur.raw_pem.clone();
+                if cur.is_unencrypted_private_key() {
+                    s.copy_secret_text(tx, "private key PEM", pem);
                 } else {
-                    s.copy_text(tx, "block PEM", raw_pem.clone());
+                    s.copy_text(tx, "block PEM", pem);
                 }
             })
             .build(k)
             .key("hero-copy-pem"),
     );
 
-    let json_text = serde_json::to_string_pretty(blk).unwrap_or_default();
+    // Compute redacted diagnostic JSON lazily on click (never on every render frame,
+    // and never exposing private key material even when reveal_secrets is on).
     actions = actions.child(
         Button::new("Copy JSON")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Mini)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.copy_text(tx, "decoded JSON", json_text.clone());
+                let Some(cur) = s.current_block() else { return };
+                let json = cur.to_diagnostic_json();
+                s.copy_text(tx, "decoded JSON", json);
             })
             .build(k)
             .key("hero-copy-json"),
     );
 
     if !blk.der.is_empty() {
-        let der_bytes = blk.der.clone();
         let default_name = format!("block-{}.der", blk.index + 1);
         actions = actions.child(
             Button::new("Save .der")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .icon(&icons::DOWNLOAD)
-                .on_press(move |_: &mut AppState, tx: &mut Tx| {
-                    let bytes = der_bytes.clone();
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    let Some(cur) = s.current_block() else { return };
+                    let bytes = cur.der.clone();
+                    let secret_file = cur.is_unencrypted_private_key();
+                    let opts = FileDialogOptions::new()
+                        .filter("Binary DER (*.der)", &["der"])
+                        .filter("All Files (*.*)", &["*"]);
                     let opts = FileDialogOptions {
                         title: "Export Binary DER".into(),
                         file_name: Some(default_name.clone()),
-                        ..Default::default()
+                        ..opts
                     };
                     tx.save_file(opts, move |s: &mut AppState, res, _| match res {
-                        Ok(Some(path)) => match std::fs::write(&path, &bytes) {
+                        Ok(Some(path)) => match write_file_secure(&path, &bytes, secret_file) {
                             Ok(()) => s.notify(format!("Saved DER to {}", path.display())),
                             Err(e) => s.notify(format!("Failed to save DER: {e}")),
                         },
@@ -574,6 +582,13 @@ fn append_cert_sections(mut stack: El, s: &AppState, cert: &DecodedCert, k: &Kit
     meta.push(("Not Before".into(), cert.not_before_utc.clone()));
     meta.push(("Not After".into(), cert.not_after_utc.clone()));
     meta.push(("Validity Span".into(), format!("{} days ({})", cert.total_days, cert.validity_summary)));
+    meta.push(("Policy Context".into(), cert.validation_profile.label().to_owned()));
+    if cert.is_self_issued && !cert.is_self_signed {
+        meta.push((
+            "Self-Issued".into(),
+            "Yes — Subject == Issuer DN, but NOT self-signed (e.g. CA key rollover)".into(),
+        ));
+    }
     meta.push(("Signature Alg".into(), format!("{} ({})", cert.signature_algorithm, cert.signature_algorithm_oid)));
     if let Some(ski) = &cert.ski_hex {
         meta.push(("Subject Key ID".into(), ski.clone()));
@@ -1284,12 +1299,12 @@ fn extensions_card(
     tc: &ThemeColors,
 ) -> El {
     let mut list = col().w_full().gap(6.0);
-    for ext in exts {
+    for (idx, ext) in exts.iter().enumerate() {
         let expanded = s.expanded_exts.contains(&ext.oid);
         let oid_toggle = ext.oid.clone();
 
         let mut hdr = row()
-            .key(format!("ext-hdr-{}", ext.oid))
+            .key(format!("ext-hdr-{idx}-{}", ext.oid))
             .role("button")
             .focusable(true)
             .cursor(Cursor::Pointer)

@@ -301,14 +301,18 @@ fn build_editor_header(s: &AppState, k: &Kit, tc: &ThemeColors) -> El {
                 .key("btn-wrap-pem"),
         )
         .child(
-            Button::new("Copy")
+            Button::new(if s.doc.has_unencrypted_private_key() { "Copy (30s)" } else { "Copy" })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .icon(&icons::COPY)
                 .help("Copy full PEM editor contents")
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                     let all = s.editor.text.clone();
-                    s.copy_text(tx, "full PEM text", all);
+                    if s.doc.has_unencrypted_private_key() {
+                        s.copy_secret_text(tx, "full PEM text (contains private key)", all);
+                    } else {
+                        s.copy_text(tx, "full PEM text", all);
+                    }
                 })
                 .build(k)
                 .key("btn-copy-all-pem"),

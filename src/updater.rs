@@ -22,6 +22,16 @@ pub const GITHUB_RELEASES_API: &str =
 pub const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/webprofusion/certify-decoder/releases";
 
+/// Allowlisted URL prefix for GitHub release links opened in the user's browser.
+const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/webprofusion/certify-decoder/";
+
+/// Validate that a release or download URL from GitHub JSON points strictly to the official
+/// repository over HTTPS before passing it to the OS URL opener.
+pub fn is_allowed_release_url(url: &str) -> bool {
+    url.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,8 +145,15 @@ pub fn parse_github_release_json(
     }
 
     let (download_name, download_url) = pick_platform_asset(&rel.assets)
+        .filter(|a| is_allowed_release_url(&a.browser_download_url))
         .map(|a| (Some(a.name.clone()), Some(a.browser_download_url.clone())))
         .unwrap_or((None, None));
+
+    let html_url = if is_allowed_release_url(&rel.html_url) {
+        rel.html_url
+    } else {
+        GITHUB_RELEASES_PAGE.to_owned()
+    };
 
     let title = rel
         .name
@@ -158,7 +175,7 @@ pub fn parse_github_release_json(
         version: latest_clean,
         tag: rel.tag_name,
         title,
-        html_url: rel.html_url,
+        html_url,
         download_url,
         download_name,
         published_date,
@@ -174,6 +191,23 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let prefs: &[&str] = &[".deb", "linux", ".tar.gz", ".appimage"];
 
+    #[cfg(target_arch = "aarch64")]
+    let arch_tags: &[&str] = &["arm64", "aarch64", "universal"];
+    #[cfg(target_arch = "x86_64")]
+    let arch_tags: &[&str] = &["x64", "amd64", "x86_64", "universal"];
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let arch_tags: &[&str] = &["universal"];
+
+    // 1. Prefer exact suffix + matching architecture
+    for suffix in prefs {
+        if let Some(a) = assets.iter().find(|a| {
+            let lo = a.name.to_ascii_lowercase();
+            lo.ends_with(suffix) && arch_tags.iter().any(|t| lo.contains(t))
+        }) {
+            return Some(a);
+        }
+    }
+    // 2. Fallback to suffix match
     for suffix in prefs {
         if let Some(a) = assets
             .iter()
@@ -182,6 +216,7 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
             return Some(a);
         }
     }
+    // 3. Fallback to keyword match
     for kw in prefs {
         if let Some(a) = assets
             .iter()
@@ -351,6 +386,30 @@ mod tests {
         // Same version reports UpToDate
         let same = parse_github_release_json("0.2.0", json).unwrap();
         assert_eq!(same, UpdateCheckOutcome::UpToDate { latest: "0.2.0".into() });
+    }
+
+    #[test]
+    fn rejects_untrusted_release_and_download_urls() {
+        assert!(is_allowed_release_url("https://github.com/webprofusion/certify-decoder/releases/tag/v0.2.1"));
+        assert!(!is_allowed_release_url("https://evil.example/certify-decoder.exe"));
+        assert!(!is_allowed_release_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_allowed_release_url("http://github.com/webprofusion/certify-decoder/releases"));
+
+        let evil_json = r###"{
+            "tag_name": "v9.9.9",
+            "html_url": "https://evil.example/phish",
+            "assets": [
+                {
+                    "name": "CertifyDecoderSetup-9.9.9-x64.exe",
+                    "browser_download_url": "https://evil.example/malware.exe"
+                }
+            ]
+        }"###;
+        let UpdateCheckOutcome::Available(rel) = parse_github_release_json("0.2.0", evil_json).unwrap() else {
+            panic!("expected Available");
+        };
+        assert_eq!(rel.html_url, GITHUB_RELEASES_PAGE);
+        assert!(rel.download_url.is_none());
     }
 
     #[test]

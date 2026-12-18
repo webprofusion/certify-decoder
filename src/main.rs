@@ -17,13 +17,22 @@ use std::path::PathBuf;
 use rune::{App, AppSpec, Key, KeyEvent};
 
 use crate::decoder::samples::SamplePreset;
-use crate::state::{AppState, InspectorTab};
+use crate::state::{AppState, InspectorTab, load_user_preferences};
 
 fn init_state() -> AppState {
     let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
+    let prefs = load_user_preferences();
+    let cli_args = rune::extra_args();
+    let disable_update_cli = cli_args.iter().any(|a| a == "--no-update-check");
+    let disable_update_env = std::env::var("CERTIFY_NO_UPDATE_CHECK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    state.auto_update_check = prefs.auto_update_check && !disable_update_cli && !disable_update_env;
+
     // Support launching with one or more file path arguments (`certify-decoder path/to/cert.pem`)
-    let file_args: Vec<PathBuf> = rune::extra_args()
+    let file_args: Vec<PathBuf> = cli_args
         .iter()
+        .filter(|a| !a.starts_with("--"))
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .collect();
@@ -103,7 +112,11 @@ fn main() {
         .on_open_files(|s, files, _| s.load_multiple_files(files))
         .on_ready(move |_| {
             if !rune::is_headless() {
-                handle.update(|s, _| s.start_update_check(false));
+                handle.update(|s, _| {
+                    if s.auto_update_check {
+                        s.start_update_check(false);
+                    }
+                });
             }
         })
         .run();
@@ -262,5 +275,99 @@ mod ui_tests {
         }
         let (_, ed_y_wrap) = rt.scroll_offset_f64("pem-editor-scroll").unwrap();
         assert!(ed_y_wrap > ed_y, "pem-editor-scroll must scroll further in Wrap mode: {ed_y_wrap} vs {ed_y}");
+    }
+
+    #[test]
+    fn finding_02_03_11_state_export_name_pfx_certs_only_roundtrip_and_adjacent_caret() {
+        use crate::decoder::Document;
+        use crate::decoder::pfx::test_helpers::build_modern_pfx;
+
+        let sample = Document::parse_text("s.pem", &SamplePreset::TlsFullChain.build(), false);
+        let pfx = build_modern_pfx(
+            &[(&sample.blocks[0].der, "Acme Leaf")],
+            &sample.blocks[3].der,
+            "review",
+            false,
+        );
+
+        let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
+        state.load_pfx_bytes("example.pfx".into(), pfx);
+        state.pfx_session.as_mut().unwrap().password_input = rune::TextEdit::new("review");
+        state.submit_pfx_password();
+
+        // Finding 02: suggested export filename must be .pem, never example.pfx!
+        assert_eq!(state.suggested_pem_export_name(), "example.pem");
+
+        // Finding 03: Inspect PFX Container -> Certs Only -> edit -> round-trip twice
+        state.toggle_pfx_raw_view();
+        state.extract_pfx_to_pem(false);
+        assert_eq!(state.suggested_pem_export_name(), "example-certs.pem");
+        assert!(!state.editor.text.contains("PRIVATE KEY"));
+        state.editor.text.push_str("\n# keep this note\n");
+        state.reparse_editor();
+        let expected_text = state.editor.text.clone();
+
+        for _ in 0..2 {
+            state.toggle_pfx_raw_view(); // Inspect PFX Container
+            assert!(state.pfx_session.as_ref().unwrap().viewing_raw);
+            state.toggle_pfx_raw_view(); // View Extracted PEM
+            assert!(!state.pfx_session.as_ref().unwrap().viewing_raw);
+            assert_eq!(state.editor.text, expected_text, "round-trip must preserve Certs Only and edits");
+            assert!(!state.editor.text.contains("PRIVATE KEY"));
+        }
+
+        // Only explicit Extract All to PEM restores the private key
+        state.toggle_pfx_raw_view();
+        state.extract_pfx_to_pem(true);
+        assert!(state.editor.text.contains("-----BEGIN PRIVATE KEY-----"));
+
+        // Finding 11: select_block(1) then sync_selection_from_caret() on adjacent PEM blocks
+        let adjacent = format!("{}\n{}\n", sample.blocks[0].raw_pem, sample.blocks[1].raw_pem);
+        state.editor = rune::TextEdit::new(adjacent);
+        state.reparse_editor();
+        state.select_block(1);
+        state.sync_selection_from_caret();
+        assert_eq!(state.selected_block, 1);
+    }
+
+    #[test]
+    fn ui_private_key_asn1_hex_masking_pki_profile_toggle_and_update_settings() {
+        use crate::decoder::ValidationProfile;
+
+        let mut state = AppState::new_with_sample(SamplePreset::TlsFullChain);
+        state.select_block(3); // Private Key, reveal_secrets = false
+
+        let mut rt = Runtime::new(state, ui::view, (1420.0, 880.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // ASN.1 and Hex tabs mask unencrypted private key while reveal_secrets == false
+        rt.update(|s, _| s.tab = InspectorTab::Asn1);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("asn1-view-masked").is_some());
+
+        rt.update(|s, _| s.tab = InspectorTab::Hex);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("hex-view-masked").is_some());
+
+        // Revealing secrets exposes ASN.1 and Hex views
+        rt.update(|s, _| s.reveal_secrets = true);
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("hex-view").is_some());
+
+        // Public TLS / Private PKI mode switch works in UI header
+        assert_eq!(rt.state.validation_profile, ValidationProfile::PublicTls);
+        let (px, py) = rt.find("btn-pki-profile").expect("PKI profile toggle visible");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.validation_profile, ValidationProfile::PrivatePki);
+
+        // Clicking version button opens Update & Startup Check settings dialog
+        let (ux, uy) = rt.find("btn-update-check").expect("version/update button visible");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(5.0 / 60.0);
+        assert!(rt.state.update_dialog_open);
+        assert!(rt.find("btn-toggle-auto-update").is_some());
     }
 }

@@ -56,13 +56,13 @@ fn format_reason_code(code: x509_parser::x509::ReasonCode) -> String {
 }
 
 pub fn decode_crl(der: &[u8]) -> Result<DecodedCrl, String> {
-    let (_, crl) = CertificateRevocationList::from_der(der)
+    let (trailing, crl) = CertificateRevocationList::from_der(der)
         .map_err(|e| format!("X.509 CRL DER parse error: {e}"))?;
 
     let version = match crl.version() {
         Some(X509Version::V1) => "v1 (0)".to_owned(),
         Some(X509Version::V2) => "v2 (1)".to_owned(),
-        Some(X509Version(n)) => format!("v{} ({n})", n + 1),
+        Some(X509Version(n)) => format!("v{} ({n})", u64::from(n) + 1),
         None => "v1 (implicit)".to_owned(),
     };
 
@@ -81,6 +81,7 @@ pub fn decode_crl(der: &[u8]) -> Result<DecodedCrl, String> {
 
     let sig_oid = crl.signature_algorithm.algorithm.to_id_string();
     let signature_algorithm = oid::display_name(&sig_oid);
+    let signature_is_weak = oid::is_weak_signature_oid(&sig_oid);
     let signature_hex = format_hex_compact(&crl.signature_value.data, 128);
     let fingerprints = compute_fingerprints(der);
 
@@ -129,6 +130,20 @@ pub fn decode_crl(der: &[u8]) -> Result<DecodedCrl, String> {
     let revoked_count = revoked.len();
 
     let mut diagnostics = Vec::new();
+    if signature_is_weak {
+        diagnostics.push(Diagnostic {
+            severity: DiagSeverity::Error,
+            title: "Deprecated CRL Signature Algorithm".into(),
+            detail: format!("{signature_algorithm} uses a weak/deprecated hash algorithm."),
+        });
+    }
+    if !trailing.is_empty() {
+        diagnostics.push(Diagnostic {
+            severity: DiagSeverity::Warning,
+            title: "Trailing Bytes After DER CRL".into(),
+            detail: format!("{} unexpected trailing byte(s) followed the CRL ASN.1 structure.", trailing.len()),
+        });
+    }
     if is_stale {
         diagnostics.push(Diagnostic {
             severity: DiagSeverity::Warning,

@@ -107,7 +107,7 @@ jobs:
 
       - name: Run tests
         shell: pwsh
-        run: cargo test
+        run: cargo test --locked
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
@@ -156,7 +156,7 @@ jobs:
           shared-key: release-macos-universal
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build universal macOS .pkg installer
         env:
@@ -208,7 +208,7 @@ jobs:
           shared-key: release-linux-x64
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build Linux x64 .deb and .tar.gz
         run: |

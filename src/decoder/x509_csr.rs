@@ -33,10 +33,14 @@ pub struct DecodedCsr {
 }
 
 pub fn decode_csr(der: &[u8]) -> Result<DecodedCsr, String> {
-    let (_, csr) = X509CertificationRequest::from_der(der)
+    let (trailing, csr) = X509CertificationRequest::from_der(der)
         .map_err(|e| format!("PKCS#10 CSR DER parse error: {e}"))?;
 
-    let version = format!("v{} ({})", csr.certification_request_info.version.0 + 1, csr.certification_request_info.version.0);
+    let version = format!(
+        "v{} ({})",
+        u64::from(csr.certification_request_info.version.0) + 1,
+        csr.certification_request_info.version.0
+    );
     let subject = parse_dn(&csr.certification_request_info.subject);
     let public_key = decode_spki(&csr.certification_request_info.subject_pki);
 
@@ -128,6 +132,13 @@ pub fn decode_csr(der: &[u8]) -> Result<DecodedCsr, String> {
             title: "Signature Not Verified".into(),
             detail: signature_note.clone(),
         }),
+    }
+    if !trailing.is_empty() {
+        diagnostics.push(Diagnostic {
+            severity: DiagSeverity::Warning,
+            title: "Trailing Bytes After DER CSR".into(),
+            detail: format!("{} unexpected trailing byte(s) followed the CSR ASN.1 structure.", trailing.len()),
+        });
     }
     if signature_is_weak {
         diagnostics.push(Diagnostic {

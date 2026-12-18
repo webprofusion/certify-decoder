@@ -19,6 +19,24 @@ use rc2::Rc2;
 use serde::Serialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use zeroize::Zeroizing;
+
+/// Safety limits for untrusted PKCS#12 / BER inputs (prevents stack overflow, CPU DoS, and OOM).
+const MAX_BER_DEPTH: usize = 32;
+const MAX_KDF_ITERATIONS: u64 = 10_000_000;
+const MAX_AUTO_PROBE_ITERATIONS: u64 = 1_000_000;
+const MAX_DERIVED_KEY_LEN: usize = 128;
+const MAX_SAFE_BAGS: usize = 4_096;
+
+/// Sanitize untrusted metadata (e.g. `friendlyName`, `CN`, `csp_name`) before writing into a
+/// single-line `# ...` PEM comment so embedded newlines cannot inject extra PEM blocks.
+pub fn sanitize_pem_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
 
 use super::asn1::{decode_oid, format_hex_compact};
 use super::cms::EmbeddedCertInfo;
@@ -102,7 +120,7 @@ pub struct PfxKeyItem {
     pub csp_name: Option<String>,
     pub encryption_info: Option<String>,
     #[serde(skip)]
-    pub pkcs8_der: Vec<u8>,
+    pub pkcs8_der: Zeroizing<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,15 +166,17 @@ impl DecodedPfx {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&format!("# PKCS#12 Certificate #{}: {}", i + 1, cert.info.common_name));
+            let cn = sanitize_pem_comment(&cert.info.common_name);
+            out.push_str(&format!("# PKCS#12 Certificate #{}: {cn}", i + 1));
             if let Some(name) = &cert.friendly_name
                 && name != &cert.info.common_name
             {
-                out.push_str(&format!(" (friendlyName: {name})"));
+                let safe_name = sanitize_pem_comment(name);
+                out.push_str(&format!(" (friendlyName: {safe_name})"));
             }
             out.push('\n');
             if let Some(id) = &cert.local_key_id {
-                out.push_str(&format!("# localKeyID: {id}\n"));
+                out.push_str(&format!("# localKeyID: {}\n", sanitize_pem_comment(id)));
             }
             out.push_str(&encode_pem("CERTIFICATE", &cert.info.raw_der));
         }
@@ -166,16 +186,17 @@ impl DecodedPfx {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&format!("# PKCS#12 Private Key #{}: {}", i + 1, key.label));
+                let safe_label = sanitize_pem_comment(&key.label);
+                out.push_str(&format!("# PKCS#12 Private Key #{}: {safe_label}", i + 1));
                 if let Some(name) = &key.friendly_name {
-                    out.push_str(&format!(" (friendlyName: {name})"));
+                    out.push_str(&format!(" (friendlyName: {})", sanitize_pem_comment(name)));
                 }
                 out.push('\n');
                 if let Some(id) = &key.local_key_id {
-                    out.push_str(&format!("# localKeyID: {id}\n"));
+                    out.push_str(&format!("# localKeyID: {}\n", sanitize_pem_comment(id)));
                 }
                 if let Some(csp) = &key.csp_name {
-                    out.push_str(&format!("# Microsoft CSP: {csp}\n"));
+                    out.push_str(&format!("# Microsoft CSP: {}\n", sanitize_pem_comment(csp)));
                 }
                 out.push_str(&encode_pem("PRIVATE KEY", &key.pkcs8_der));
             }
@@ -185,7 +206,11 @@ impl DecodedPfx {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&format!("# PKCS#12 CRL #{}: {}\n", i + 1, crl.issuer));
+            out.push_str(&format!(
+                "# PKCS#12 CRL #{}: {}\n",
+                i + 1,
+                sanitize_pem_comment(&crl.issuer)
+            ));
             out.push_str(&encode_pem("X509 CRL", &crl.raw_der));
         }
         out
@@ -266,14 +291,21 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
         if mac.alg_oid == OID_SHA1 {
             has_legacy_crypto = true;
         }
-        if let Some(it) = mac.iterations {
+        // For PBMAC1 (RFC 9579), iterations live inside PBMAC1-params -> PBKDF2-params,
+        // not in the outer MacData.iterations field (which defaults to 1 when omitted).
+        let effective_iters = if mac.alg_oid == OID_PBMAC1 {
+            parse_pbmac1_params(mac).ok().map(|p| p.iterations)
+        } else {
+            mac.iterations
+        };
+        if let Some(it) = effective_iters {
             details.push(("MAC Iterations".into(), it.to_string()));
             if it < 2048 {
                 low_iterations_warn = true;
             }
         }
         mac_algorithm = Some(alg_label);
-        mac_iterations = mac.iterations;
+        mac_iterations = effective_iters;
     } else {
         details.push(("Integrity MAC".into(), "None (unsigned PFX)".into()));
     }
@@ -285,6 +317,7 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
     // Collect top-level encryption metadata before decryption
     let mut encryption_algorithms = Vec::new();
     let mut has_encrypted_content = false;
+    let mut max_seen_iterations = mac_iterations.unwrap_or(0);
     for ci in &safe_infos {
         if ci.content_type == OID_ENCRYPTED_DATA {
             has_encrypted_content = true;
@@ -293,8 +326,11 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
                 if is_legacy_pbe(&ed.alg) {
                     has_legacy_crypto = true;
                 }
-                if ed.alg.iterations.is_some_and(|i| i < 2048) {
-                    low_iterations_warn = true;
+                if let Some(it) = ed.alg.iterations {
+                    max_seen_iterations = max_seen_iterations.max(it);
+                    if it < 2048 {
+                        low_iterations_warn = true;
+                    }
                 }
                 if !encryption_algorithms.contains(&desc) {
                     encryption_algorithms.push(desc);
@@ -303,11 +339,19 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
         }
     }
 
+    // Avoid synchronous UI-thread CPU DoS during automatic empty-password probing when a PFX
+    // declares very high iteration counts; prompt the user for an explicit password instead.
+    let skip_auto_probe = password.is_none() && max_seen_iterations > MAX_AUTO_PROBE_ITERATIONS;
+
     // Determine which password candidate(s) to try
     let try_pw = password.unwrap_or("");
-    let mac_status = match &env.mac_data {
-        None => PfxMacStatus::NotPresent,
-        Some(mac) => verify_pfx_mac(mac, &env.auth_safe_bytes, try_pw),
+    let mac_status = if skip_auto_probe {
+        PfxMacStatus::Unchecked
+    } else {
+        match &env.mac_data {
+            None => PfxMacStatus::NotPresent,
+            Some(mac) => verify_pfx_mac(mac, &env.auth_safe_bytes, try_pw),
+        }
     };
 
     // If caller supplied an explicit password and MAC verification explicitly failed, fail cleanly!
@@ -320,10 +364,10 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
     let mut keys = Vec::new();
     let mut crls = Vec::new();
     let mut secret_bag_count = 0usize;
-    let mut locked_bag_count = 0usize;
+    let mut locked_bag_count = if skip_auto_probe { 1 } else { 0 };
     let mut decrypt_error: Option<String> = None;
 
-    let should_attempt_decrypt = mac_status != PfxMacStatus::InvalidPassword;
+    let should_attempt_decrypt = !skip_auto_probe && mac_status != PfxMacStatus::InvalidPassword;
     if should_attempt_decrypt {
         for ci in &safe_infos {
             match ci.content_type.as_str() {
@@ -341,6 +385,7 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
                             &mut has_legacy_crypto,
                             &mut low_iterations_warn,
                             &mut decrypt_error,
+                            0,
                         );
                     }
                 }
@@ -359,6 +404,7 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
                                 &mut has_legacy_crypto,
                                 &mut low_iterations_warn,
                                 &mut decrypt_error,
+                                0,
                             );
                         }
                         Err(e) => {
@@ -448,6 +494,12 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
                 title: "PFX Has No Integrity MAC".into(),
                 detail: "This PKCS#12 file does not contain a MacData integrity check.".into(),
             });
+        } else if effective_mac_status == PfxMacStatus::Unsupported {
+            diagnostics.push(Diagnostic {
+                severity: DiagSeverity::Warning,
+                title: "PFX Integrity MAC Unsupported or Unverified".into(),
+                detail: "The container's MAC algorithm or parameters could not be verified.".into(),
+            });
         }
         if password.is_none() && !keys.is_empty() {
             diagnostics.push(Diagnostic {
@@ -497,17 +549,24 @@ pub fn decode_pfx(bytes: &[u8], password: Option<&str>) -> Result<DecodedPfx, St
 // ============================================================================
 
 #[derive(Clone, Copy)]
-struct BerTlv<'a> {
-    class: u8,
-    constructed: bool,
-    tag: u32,
+pub(crate) struct BerTlv<'a> {
+    pub(crate) class: u8,
+    pub(crate) constructed: bool,
+    pub(crate) tag: u32,
     /// Full TLV bytes including header (and EOC if indefinite).
-    raw: &'a [u8],
+    pub(crate) raw: &'a [u8],
     /// Content bytes (excluding header and excluding EOC if indefinite).
-    content: &'a [u8],
+    pub(crate) content: &'a [u8],
 }
 
-fn read_tlv(buf: &[u8]) -> Result<(BerTlv<'_>, &[u8]), String> {
+pub(crate) fn read_tlv(buf: &[u8]) -> Result<(BerTlv<'_>, &[u8]), String> {
+    read_tlv_depth(buf, 0)
+}
+
+fn read_tlv_depth(buf: &[u8], depth: usize) -> Result<(BerTlv<'_>, &[u8]), String> {
+    if depth > MAX_BER_DEPTH {
+        return Err("ASN.1 BER nesting depth limit exceeded".into());
+    }
     if buf.is_empty() {
         return Err("Unexpected end of ASN.1 data".into());
     }
@@ -556,7 +615,7 @@ fn read_tlv(buf: &[u8]) -> Result<(BerTlv<'_>, &[u8]), String> {
                     rest,
                 ));
             }
-            let (_, next_rest) = read_tlv(&buf[cursor..])?;
+            let (_, next_rest) = read_tlv_depth(&buf[cursor..], depth + 1)?;
             let consumed = buf.len() - cursor - next_rest.len();
             if consumed == 0 {
                 return Err("Zero-length BER child".into());
@@ -610,7 +669,7 @@ fn read_tlv(buf: &[u8]) -> Result<(BerTlv<'_>, &[u8]), String> {
     }
 }
 
-fn read_children<'a>(content: &'a [u8]) -> Result<Vec<BerTlv<'a>>, String> {
+pub(crate) fn read_children<'a>(content: &'a [u8]) -> Result<Vec<BerTlv<'a>>, String> {
     let mut out = Vec::new();
     let mut cur = content;
     while !cur.is_empty() {
@@ -621,18 +680,28 @@ fn read_children<'a>(content: &'a [u8]) -> Result<Vec<BerTlv<'a>>, String> {
     Ok(out)
 }
 
-fn read_uint(tlv: &BerTlv<'_>) -> Result<u64, String> {
+pub(crate) fn read_uint(tlv: &BerTlv<'_>) -> Result<u64, String> {
     if tlv.class != 0 || tlv.tag != 2 || tlv.content.is_empty() {
         return Err("Expected ASN.1 INTEGER".into());
     }
+    if (tlv.content[0] & 0x80) != 0 {
+        return Err("Negative ASN.1 INTEGER not allowed".into());
+    }
+    let mut slice = tlv.content;
+    while slice.len() > 1 && slice[0] == 0 {
+        slice = &slice[1..];
+    }
+    if slice.len() > 8 {
+        return Err("ASN.1 INTEGER overflow (> 64 bits)".into());
+    }
     let mut val = 0u64;
-    for &b in tlv.content {
-        val = val.checked_shl(8).ok_or("INTEGER overflow")? | (b as u64);
+    for &b in slice {
+        val = (val << 8) | (b as u64);
     }
     Ok(val)
 }
 
-fn read_oid(tlv: &BerTlv<'_>) -> Result<String, String> {
+pub(crate) fn read_oid(tlv: &BerTlv<'_>) -> Result<String, String> {
     if tlv.class != 0 || tlv.tag != 6 || tlv.content.is_empty() {
         return Err("Expected ASN.1 OBJECT IDENTIFIER".into());
     }
@@ -640,7 +709,14 @@ fn read_oid(tlv: &BerTlv<'_>) -> Result<String, String> {
 }
 
 /// Extract bytes from a primitive OR constructed (BER chunked) OCTET STRING or IMPLICIT [0] OCTET STRING.
-fn extract_octet_bytes(tlv: &BerTlv<'_>) -> Result<Vec<u8>, String> {
+pub(crate) fn extract_octet_bytes(tlv: &BerTlv<'_>) -> Result<Vec<u8>, String> {
+    extract_octet_bytes_depth(tlv, 0)
+}
+
+fn extract_octet_bytes_depth(tlv: &BerTlv<'_>, depth: usize) -> Result<Vec<u8>, String> {
+    if depth > MAX_BER_DEPTH {
+        return Err("Constructed OCTET STRING nesting depth limit exceeded".into());
+    }
     if !tlv.constructed {
         return Ok(tlv.content.to_vec());
     }
@@ -648,8 +724,8 @@ fn extract_octet_bytes(tlv: &BerTlv<'_>) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut cur = tlv.content;
     while !cur.is_empty() {
-        let (child, rest) = read_tlv(cur)?;
-        let part = extract_octet_bytes(&child)?;
+        let (child, rest) = read_tlv_depth(cur, depth + 1)?;
+        let part = extract_octet_bytes_depth(&child, depth + 1)?;
         out.extend_from_slice(&part);
         cur = rest;
     }
@@ -868,7 +944,11 @@ fn parse_pbe_algorithm(tlv: &BerTlv<'_>) -> Result<PbeAlgorithm, String> {
         let mut prf_oid = OID_HMAC_SHA1.to_owned();
         for extra in kdf_params.iter().skip(2) {
             if extra.class == 0 && extra.tag == 2 {
-                key_length = Some(read_uint(extra)? as usize);
+                let kl = read_uint(extra)?;
+                if kl == 0 || kl > MAX_DERIVED_KEY_LEN as u64 {
+                    return Err(format!("Unsupported PBKDF2 keyLength: {kl}"));
+                }
+                key_length = Some(kl as usize);
             } else if extra.class == 0 && extra.tag == 16 {
                 let prf_children = read_children(extra.content)?;
                 if let Some(first) = prf_children.first() {
@@ -884,7 +964,7 @@ fn parse_pbe_algorithm(tlv: &BerTlv<'_>) -> Result<PbeAlgorithm, String> {
             let rc2_c = read_children(rc2_p.content)?;
             if rc2_c.len() >= 2 && rc2_c[0].tag == 2 {
                 let ver = read_uint(&rc2_c[0])?;
-                let eff = rc2_version_to_eff_bits(ver);
+                let eff = rc2_version_to_eff_bits(ver)?;
                 (extract_octet_bytes(&rc2_c[1])?, Some(eff))
             } else if let Some(first) = rc2_c.first() {
                 (extract_octet_bytes(first)?, Some(32))
@@ -937,13 +1017,13 @@ fn parse_pbe_algorithm(tlv: &BerTlv<'_>) -> Result<PbeAlgorithm, String> {
     })
 }
 
-fn rc2_version_to_eff_bits(ver: u64) -> usize {
+fn rc2_version_to_eff_bits(ver: u64) -> Result<usize, String> {
     match ver {
-        160 => 40,
-        120 => 64,
-        58 => 128,
-        v if v >= 256 => v as usize,
-        _ => 40,
+        160 => Ok(40),
+        120 => Ok(64),
+        58 => Ok(128),
+        v if (256..=1024).contains(&v) => Ok(v as usize),
+        v => Err(format!("Unsupported RC2 effective key bits parameter: {v}")),
     }
 }
 
@@ -996,7 +1076,11 @@ fn extract_safe_contents(
     has_legacy_crypto: &mut bool,
     low_iterations_warn: &mut bool,
     decrypt_error: &mut Option<String>,
+    depth: usize,
 ) {
+    if depth > MAX_BER_DEPTH {
+        return;
+    }
     let Ok((seq, _)) = read_tlv(bytes) else {
         return;
     };
@@ -1007,7 +1091,7 @@ fn extract_safe_contents(
         return;
     };
 
-    for bag in &bags {
+    for bag in bags.iter().take(MAX_SAFE_BAGS) {
         if bag.class != 0 || !bag.constructed || bag.tag != 16 {
             continue;
         }
@@ -1057,7 +1141,7 @@ fn extract_safe_contents(
                 }
             }
             OID_KEY_BAG => {
-                let pkcs8_der = bag_val.raw.to_vec();
+                let pkcs8_der = Zeroizing::new(bag_val.raw.to_vec());
                 let label = decode_key_block("PRIVATE KEY", &pkcs8_der, &[])
                     .map(|k| k.short_label)
                     .unwrap_or_else(|_| "PKCS#8 Private Key".into());
@@ -1089,6 +1173,7 @@ fn extract_safe_contents(
                     }
                     match decrypt_with_pbe(&alg, &ct, password) {
                         Ok(pkcs8_der) if looks_like_asn1_sequence(&pkcs8_der) => {
+                            let pkcs8_der = Zeroizing::new(pkcs8_der);
                             let label = decode_key_block("PRIVATE KEY", &pkcs8_der, &[])
                                 .map(|k| k.short_label)
                                 .unwrap_or_else(|_| "PKCS#8 Private Key".into());
@@ -1150,6 +1235,7 @@ fn extract_safe_contents(
                     has_legacy_crypto,
                     low_iterations_warn,
                     decrypt_error,
+                    depth + 1,
                 );
             }
             OID_SECRET_BAG => {
@@ -1246,6 +1332,7 @@ impl HashKind {
         }
     }
 
+    #[cfg(test)]
     fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
         match self {
             Self::Sha1 => {
@@ -1270,11 +1357,36 @@ impl HashKind {
             }
         }
     }
+
+    fn verify_hmac(self, key: &[u8], data: &[u8], expected: &[u8]) -> bool {
+        match self {
+            Self::Sha1 => {
+                let Ok(mut m) = <Hmac<Sha1> as Mac>::new_from_slice(key) else { return false };
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            }
+            Self::Sha256 => {
+                let Ok(mut m) = <Hmac<Sha256> as Mac>::new_from_slice(key) else { return false };
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            }
+            Self::Sha384 => {
+                let Ok(mut m) = <Hmac<Sha384> as Mac>::new_from_slice(key) else { return false };
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            }
+            Self::Sha512 => {
+                let Ok(mut m) = <Hmac<Sha512> as Mac>::new_from_slice(key) else { return false };
+                m.update(data);
+                m.verify_slice(expected).is_ok()
+            }
+        }
+    }
 }
 
 /// Encode a password as PKCS#12 BMPString (UTF-16BE + trailing 0x00 0x00).
-fn encode_bmp_password(pw: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity((pw.len() + 1) * 2);
+fn encode_bmp_password(pw: &str) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity((pw.len() + 1) * 2));
     for u in pw.encode_utf16() {
         out.extend_from_slice(&u.to_be_bytes());
     }
@@ -1282,7 +1394,7 @@ fn encode_bmp_password(pw: &str) -> Vec<u8> {
     out
 }
 
-/// RFC 7292 Appendix B.2 key/IV/MAC derivation function.
+/// RFC 7292 Appendix B.2 key/IV/MAC derivation function (with strict DoS bounds).
 fn pkcs12_kdf(
     hash: HashKind,
     id: u8,
@@ -1290,10 +1402,18 @@ fn pkcs12_kdf(
     salt: &[u8],
     iterations: u64,
     out_len: usize,
-) -> Vec<u8> {
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if iterations == 0 || iterations > MAX_KDF_ITERATIONS {
+        return Err(format!(
+            "PKCS#12 KDF iteration count ({iterations}) outside safe limit (1..={MAX_KDF_ITERATIONS})"
+        ));
+    }
+    if out_len == 0 || out_len > MAX_DERIVED_KEY_LEN {
+        return Err(format!("PKCS#12 KDF output length ({out_len}) outside safe limit"));
+    }
+
     let v = hash.block_len();
     let u = hash.digest_len();
-    let iterations = iterations.max(1);
 
     let d = vec![id; v];
 
@@ -1304,31 +1424,31 @@ fn pkcs12_kdf(
     }
 
     let p_len = if pass_bytes.is_empty() { 0 } else { v * pass_bytes.len().div_ceil(v) };
-    let mut p = Vec::with_capacity(p_len);
+    let mut p = Zeroizing::new(Vec::with_capacity(p_len));
     for i in 0..p_len {
         p.push(pass_bytes[i % pass_bytes.len()]);
     }
 
-    let mut i_buf = Vec::with_capacity(s.len() + p.len());
+    let mut i_buf = Zeroizing::new(Vec::with_capacity(s.len() + p.len()));
     i_buf.extend_from_slice(&s);
     i_buf.extend_from_slice(&p);
 
     let c = out_len.div_ceil(u);
-    let mut derived = Vec::with_capacity(c * u);
+    let mut derived = Zeroizing::new(Vec::with_capacity(c * u));
 
     for round in 0..c {
-        let mut input = Vec::with_capacity(d.len() + i_buf.len());
+        let mut input = Zeroizing::new(Vec::with_capacity(d.len() + i_buf.len()));
         input.extend_from_slice(&d);
         input.extend_from_slice(&i_buf);
 
-        let mut a = hash.hash(&input);
+        let mut a = Zeroizing::new(hash.hash(&input));
         for _ in 1..iterations {
-            a = hash.hash(&a);
+            a = Zeroizing::new(hash.hash(&a));
         }
         derived.extend_from_slice(&a);
 
         if round + 1 < c {
-            let mut b = Vec::with_capacity(v);
+            let mut b = Zeroizing::new(Vec::with_capacity(v));
             for idx in 0..v {
                 b.push(a[idx % a.len()]);
             }
@@ -1344,7 +1464,7 @@ fn pkcs12_kdf(
     }
 
     derived.truncate(out_len);
-    derived
+    Ok(derived)
 }
 
 fn verify_pfx_mac(mac: &PfxMacData, auth_safe_bytes: &[u8], password: &str) -> PfxMacStatus {
@@ -1357,6 +1477,9 @@ fn verify_pfx_mac(mac: &PfxMacData, auth_safe_bytes: &[u8], password: &str) -> P
         return PfxMacStatus::Unsupported;
     };
     let iters = mac.iterations.unwrap_or(1);
+    if iters == 0 || iters > MAX_KDF_ITERATIONS {
+        return PfxMacStatus::Unsupported;
+    }
 
     // For empty password "", try both standard BMPString [0, 0] and empty slice []
     // because Windows/OpenSSL/Java differ on null vs empty password MAC encoding.
@@ -1368,57 +1491,51 @@ fn verify_pfx_mac(mac: &PfxMacData, auth_safe_bytes: &[u8], password: &str) -> P
     };
 
     for pass_bytes in candidates {
-        let mac_key = pkcs12_kdf(hash, 3, pass_bytes, &mac.salt, iters, hash.digest_len());
-        let computed = hash.hmac(&mac_key, auth_safe_bytes);
-        if constant_time_eq(&computed, &mac.digest) {
+        let Ok(mac_key) = pkcs12_kdf(hash, 3, pass_bytes, &mac.salt, iters, hash.digest_len()) else {
+            return PfxMacStatus::Unsupported;
+        };
+        if hash.verify_hmac(&mac_key, auth_safe_bytes, &mac.digest) {
             return PfxMacStatus::Verified;
         }
     }
     PfxMacStatus::InvalidPassword
 }
 
-fn verify_pbmac1(mac: &PfxMacData, auth_safe_bytes: &[u8], password: &str) -> PfxMacStatus {
-    let Some(params_raw) = &mac.alg_params else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok((p_tlv, _)) = read_tlv(params_raw) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(p_children) = read_children(p_tlv.content) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let (Some(kdf_tlv), Some(mac_tlv)) = (p_children.first(), p_children.get(1)) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(kdf_c) = read_children(kdf_tlv.content) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(mac_c) = read_children(mac_tlv.content) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(kdf_oid) = kdf_c.first().ok_or("").and_then(|t| read_oid(t).map_err(|_| "")) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(mac_oid) = mac_c.first().ok_or("").and_then(|t| read_oid(t).map_err(|_| "")) else {
-        return PfxMacStatus::Unsupported;
-    };
+struct Pbmac1Params {
+    salt: Vec<u8>,
+    iterations: u64,
+    key_len: Option<usize>,
+    prf_oid: String,
+    hmac_kind: HashKind,
+}
+
+fn parse_pbmac1_params(mac: &PfxMacData) -> Result<Pbmac1Params, String> {
+    let params_raw = mac.alg_params.as_deref().ok_or("Missing PBMAC1 params")?;
+    let (p_tlv, _) = read_tlv(params_raw)?;
+    let p_children = read_children(p_tlv.content)?;
+    let (kdf_tlv, mac_tlv) = (
+        p_children.first().ok_or("Missing PBMAC1 KDF")?,
+        p_children.get(1).ok_or("Missing PBMAC1 MAC")?,
+    );
+    let kdf_c = read_children(kdf_tlv.content)?;
+    let mac_c = read_children(mac_tlv.content)?;
+    let kdf_oid = read_oid(kdf_c.first().ok_or("Missing KDF OID")?)?;
+    let mac_oid = read_oid(mac_c.first().ok_or("Missing MAC OID")?)?;
     if kdf_oid != OID_PBKDF2 {
-        return PfxMacStatus::Unsupported;
+        return Err("Unsupported PBMAC1 KDF".into());
     }
-    let Some(kdf_p) = kdf_c.get(1).and_then(|t| read_children(t.content).ok()) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(salt) = kdf_p.first().ok_or("").and_then(|t| extract_octet_bytes(t).map_err(|_| "")) else {
-        return PfxMacStatus::Unsupported;
-    };
-    let Ok(iters) = kdf_p.get(1).ok_or("").and_then(|t| read_uint(t).map_err(|_| "")) else {
-        return PfxMacStatus::Unsupported;
-    };
+    let kdf_p = read_children(kdf_c.get(1).ok_or("Missing PBKDF2 params")?.content)?;
+    let salt = extract_octet_bytes(kdf_p.first().ok_or("Missing PBKDF2 salt")?)?;
+    let iterations = read_uint(kdf_p.get(1).ok_or("Missing PBKDF2 iterations")?)?;
     let mut key_len = None;
     let mut prf_oid = OID_HMAC_SHA1.to_owned();
     for extra in kdf_p.iter().skip(2) {
         if extra.class == 0 && extra.tag == 2 {
-            key_len = read_uint(extra).ok().map(|v| v as usize);
+            let kl = read_uint(extra)?;
+            if kl == 0 || kl > MAX_DERIVED_KEY_LEN as u64 {
+                return Err("Unsupported PBMAC1 keyLength".into());
+            }
+            key_len = Some(kl as usize);
         } else if extra.class == 0 && extra.tag == 16
             && let Ok(pc) = read_children(extra.content)
             && let Some(o) = pc.first().and_then(|t| read_oid(t).ok())
@@ -1426,15 +1543,31 @@ fn verify_pbmac1(mac: &PfxMacData, auth_safe_bytes: &[u8], password: &str) -> Pf
             prf_oid = o;
         }
     }
-    let Some(hmac_kind) = hmac_oid_to_hash(&mac_oid) else {
+    let hmac_kind = hmac_oid_to_hash(&mac_oid).ok_or("Unsupported PBMAC1 HMAC")?;
+    Ok(Pbmac1Params {
+        salt,
+        iterations,
+        key_len,
+        prf_oid,
+        hmac_kind,
+    })
+}
+
+fn verify_pbmac1(mac: &PfxMacData, auth_safe_bytes: &[u8], password: &str) -> PfxMacStatus {
+    let Ok(params) = parse_pbmac1_params(mac) else {
         return PfxMacStatus::Unsupported;
     };
-    let dk_len = key_len.unwrap_or_else(|| hmac_kind.digest_len());
-    let Ok(key) = derive_pbkdf2(password.as_bytes(), &salt, iters as u32, &prf_oid, dk_len) else {
+    let dk_len = params.key_len.unwrap_or_else(|| params.hmac_kind.digest_len());
+    let Ok(key) = derive_pbkdf2(
+        password.as_bytes(),
+        &params.salt,
+        params.iterations,
+        &params.prf_oid,
+        dk_len,
+    ) else {
         return PfxMacStatus::Unsupported;
     };
-    let computed = hmac_kind.hmac(&key, auth_safe_bytes);
-    if constant_time_eq(&computed, &mac.digest) {
+    if params.hmac_kind.verify_hmac(&key, auth_safe_bytes, &mac.digest) {
         PfxMacStatus::Verified
     } else {
         PfxMacStatus::InvalidPassword
@@ -1454,12 +1587,20 @@ fn hmac_oid_to_hash(oid: &str) -> Option<HashKind> {
 fn derive_pbkdf2(
     password: &[u8],
     salt: &[u8],
-    iterations: u32,
+    iterations: u64,
     prf_oid: &str,
     out_len: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; out_len];
-    let iters = iterations.max(1);
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if iterations == 0 || iterations > MAX_KDF_ITERATIONS {
+        return Err(format!(
+            "PBKDF2 iteration count ({iterations}) outside safe limit (1..={MAX_KDF_ITERATIONS})"
+        ));
+    }
+    if out_len == 0 || out_len > MAX_DERIVED_KEY_LEN {
+        return Err(format!("PBKDF2 derived key length ({out_len}) outside safe limit"));
+    }
+    let iters = u32::try_from(iterations).map_err(|_| "PBKDF2 iteration count overflow".to_owned())?;
+    let mut out = Zeroizing::new(vec![0u8; out_len]);
     match prf_oid {
         OID_HMAC_SHA1 => pbkdf2_hmac::<Sha1>(password, salt, iters, &mut out),
         OID_HMAC_SHA256 => pbkdf2_hmac::<Sha256>(password, salt, iters, &mut out),
@@ -1506,7 +1647,7 @@ fn decrypt_pbes2(p2: &Pbes2Params, ciphertext: &[u8], password: &str) -> Result<
     let key = derive_pbkdf2(
         password.as_bytes(),
         &p2.salt,
-        p2.iterations as u32,
+        p2.iterations,
         &p2.prf_oid,
         key_len,
     )?;
@@ -1530,31 +1671,31 @@ fn decrypt_pkcs12_pbes1(
     let iters = alg.iterations.unwrap_or(1);
     match alg.oid.as_str() {
         OID_PBE_SHA1_3DES_3KEY => {
-            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 24);
-            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8);
+            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 24)?;
+            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8)?;
             cbc_decrypt_3des(&key, &iv, ciphertext)
         }
         OID_PBE_SHA1_3DES_2KEY => {
-            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 16);
-            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8);
+            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 16)?;
+            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8)?;
             cbc_decrypt_2des(&key, &iv, ciphertext)
         }
         OID_PBE_SHA1_RC2_40 => {
-            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 5);
-            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8);
+            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 5)?;
+            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8)?;
             cbc_decrypt_rc2(&key, &iv, 40, ciphertext)
         }
         OID_PBE_SHA1_RC2_128 => {
-            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 16);
-            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8);
+            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 16)?;
+            let iv = pkcs12_kdf(HashKind::Sha1, 2, pass_bytes, &alg.salt, iters, 8)?;
             cbc_decrypt_rc2(&key, &iv, 128, ciphertext)
         }
         OID_PBE_SHA1_RC4_128 => {
-            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 16);
+            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 16)?;
             Ok(rc4_apply(&key, ciphertext))
         }
         OID_PBE_SHA1_RC4_40 => {
-            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 5);
+            let key = pkcs12_kdf(HashKind::Sha1, 1, pass_bytes, &alg.salt, iters, 5)?;
             Ok(rc4_apply(&key, ciphertext))
         }
         _ => Err(format!(
@@ -1612,6 +1753,9 @@ fn cbc_decrypt_rc2(key: &[u8], iv: &[u8], eff_key_bits: usize, ct: &[u8]) -> Res
     if iv.len() != 8 || ct.is_empty() || ct.len() % 8 != 0 {
         return Err("Invalid RC2-CBC IV or ciphertext block size".into());
     }
+    if key.is_empty() || key.len() > 128 || eff_key_bits == 0 || eff_key_bits > 1024 {
+        return Err("Invalid RC2 key or effective key bits".into());
+    }
     let cipher = Rc2::new_with_eff_key_len(key, eff_key_bits);
     let mut prev = [0u8; 8];
     prev.copy_from_slice(iv);
@@ -1651,17 +1795,6 @@ fn rc4_apply(key: &[u8], data: &[u8]) -> Vec<u8> {
         out.push(b ^ k);
     }
     out
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 // ============================================================================
@@ -1785,7 +1918,7 @@ pub(crate) mod test_helpers {
             .collect();
         let cert_safe_contents = der_seq(&cert_bags);
 
-        let dk_certs = derive_pbkdf2(password.as_bytes(), salt, iters, OID_HMAC_SHA256, 32).unwrap();
+        let dk_certs = derive_pbkdf2(password.as_bytes(), salt, iters as u64, OID_HMAC_SHA256, 32).unwrap();
         let enc_certs = cbc::Encryptor::<Aes256>::new_from_slices(&dk_certs, iv)
             .unwrap()
             .encrypt_padded_vec_mut::<Pkcs7>(&cert_safe_contents);
@@ -1821,7 +1954,7 @@ pub(crate) mod test_helpers {
         ]);
 
         // Shrouded key bag with PBES2 AES-256-CBC
-        let dk_key = derive_pbkdf2(password.as_bytes(), salt, iters, OID_HMAC_SHA256, 32).unwrap();
+        let dk_key = derive_pbkdf2(password.as_bytes(), salt, iters as u64, OID_HMAC_SHA256, 32).unwrap();
         let enc_key = cbc::Encryptor::<Aes256>::new_from_slices(&dk_key, iv)
             .unwrap()
             .encrypt_padded_vec_mut::<Pkcs7>(pkcs8_key);
@@ -1841,7 +1974,7 @@ pub(crate) mod test_helpers {
 
         // Compute HMAC-SHA256 MAC using PKCS#12 KDF
         let bmp = encode_bmp_password(password);
-        let mac_key = pkcs12_kdf(HashKind::Sha256, 3, &bmp, salt, iters as u64, 32);
+        let mac_key = pkcs12_kdf(HashKind::Sha256, 3, &bmp, salt, iters as u64, 32).unwrap();
         let mac_digest = HashKind::Sha256.hmac(&mac_key, &auth_safe_inner);
 
         let mac_data = der_seq(&[
@@ -1880,8 +2013,8 @@ pub(crate) mod test_helpers {
 
         // Encrypt certBag with pbeWithSHAAnd40BitRC2-CBC
         let cert_sc = der_seq(&[cert_bag(cert_der, "Legacy RC2 Cert", b"\xAA\xBB")]);
-        let rc2_key = pkcs12_kdf(HashKind::Sha1, 1, &bmp, salt, iters, 5);
-        let rc2_iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iters, 8);
+        let rc2_key = pkcs12_kdf(HashKind::Sha1, 1, &bmp, salt, iters, 5).unwrap();
+        let rc2_iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iters, 8).unwrap();
         let rc2_cipher = Rc2::new_with_eff_key_len(&rc2_key, 40);
         let mut padded = cert_sc.clone();
         let pad = 8 - (padded.len() % 8);
@@ -1916,8 +2049,8 @@ pub(crate) mod test_helpers {
         ]);
 
         // Shrouded key bag with pbeWithSHAAnd3-KeyTripleDES-CBC
-        let tdes_key = pkcs12_kdf(HashKind::Sha1, 1, &bmp, salt, iters, 24);
-        let tdes_iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iters, 8);
+        let tdes_key = pkcs12_kdf(HashKind::Sha1, 1, &bmp, salt, iters, 24).unwrap();
+        let tdes_iv = pkcs12_kdf(HashKind::Sha1, 2, &bmp, salt, iters, 8).unwrap();
         let enc_key = cbc::Encryptor::<TdesEde3>::new_from_slices(&tdes_key, &tdes_iv)
             .unwrap()
             .encrypt_padded_vec_mut::<Pkcs7>(pkcs8_key);
@@ -1933,7 +2066,7 @@ pub(crate) mod test_helpers {
         ]);
 
         let auth_safe_inner = der_seq(&[enc_ci, key_ci]);
-        let mac_key = pkcs12_kdf(HashKind::Sha1, 3, &bmp, salt, iters, 20);
+        let mac_key = pkcs12_kdf(HashKind::Sha1, 3, &bmp, salt, iters, 20).unwrap();
         let mac_digest = HashKind::Sha1.hmac(&mac_key, &auth_safe_inner);
 
         let mac_data = der_seq(&[
@@ -2040,5 +2173,48 @@ mod tests {
         assert_eq!(unlocked.keys.len(), 1);
         assert_eq!(unlocked.certs[0].friendly_name.as_deref(), Some("Legacy RC2 Cert"));
         assert!(unlocked.diagnostics.iter().any(|d| d.title.contains("Legacy PKCS#12")));
+    }
+
+    #[test]
+    fn pfx_hardening_rejects_deep_ber_nesting_excessive_kdf_and_invalid_rc2() {
+        // 1. Deeply nested indefinite-length BER must return Err, never stack-overflow
+        let mut deep = Vec::new();
+        for _ in 0..200 {
+            deep.extend_from_slice(&[0x30, 0x80]);
+        }
+        for _ in 0..200 {
+            deep.extend_from_slice(&[0x00, 0x00]);
+        }
+        assert!(read_tlv(&deep).is_err());
+        assert!(!looks_like_pfx(&deep));
+
+        // 2. Excessive KDF iterations & output length must fail cleanly
+        assert!(pkcs12_kdf(HashKind::Sha256, 3, b"pw", b"salt", MAX_KDF_ITERATIONS + 1, 32).is_err());
+        assert!(derive_pbkdf2(b"pw", b"salt", MAX_KDF_ITERATIONS + 1, OID_HMAC_SHA256, 32).is_err());
+        assert!(derive_pbkdf2(b"pw", b"salt", 1000, OID_HMAC_SHA256, MAX_DERIVED_KEY_LEN + 1).is_err());
+
+        // 3. Invalid RC2 key length / effective key bits must return Err, never panic
+        assert!(cbc_decrypt_rc2(&[], &[0; 8], 40, &[0; 8]).is_err());
+        assert!(cbc_decrypt_rc2(&[0; 16], &[0; 8], 2048, &[0; 8]).is_err());
+        assert!(rc2_version_to_eff_bits(2048).is_err());
+
+        // 4. Negative or >64-bit ASN.1 INTEGER must be rejected by read_uint
+        let neg = BerTlv { class: 0, constructed: false, tag: 2, raw: &[0x02, 0x01, 0xFF], content: &[0xFF] };
+        assert!(read_uint(&neg).is_err());
+        let huge = BerTlv { class: 0, constructed: false, tag: 2, raw: &[], content: &[0x01; 9] };
+        assert!(read_uint(&huge).is_err());
+    }
+
+    #[test]
+    fn pfx_sanitizes_newlines_in_friendly_name_to_prevent_pem_injection() {
+        let sample = Document::parse_text("s.pem", &SamplePreset::TlsFullChain.build(), false);
+        let leaf = &sample.blocks[0].der;
+        let key = &sample.blocks[3].der;
+        let malicious_name = format!("Evil\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, leaf));
+        let pfx_bytes = build_modern_pfx(&[(leaf, &malicious_name)], key, "review", false);
+        let unlocked = decode_pfx(&pfx_bytes, Some("review")).unwrap();
+        let certs_only_pem = unlocked.to_pem_bundle(false);
+        let reparsed = Document::parse_text("example.pem", &certs_only_pem, true);
+        assert_eq!(reparsed.blocks.len(), 1, "embedded newline in friendlyName must not inject extra PEM blocks");
     }
 }

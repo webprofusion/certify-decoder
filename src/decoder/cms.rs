@@ -6,8 +6,8 @@
 
 use serde::Serialize;
 
-use super::asn1::parse_asn1_tree;
 use super::oid;
+use super::pfx::{read_children, read_oid, read_tlv, read_uint};
 use super::x509_cert::{DecodedCert, DiagSeverity, Diagnostic, Fingerprints, compute_fingerprints, decode_certificate};
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,20 +36,19 @@ pub struct DecodedCms {
 }
 
 pub fn decode_cms_or_pkcs7(der: &[u8]) -> Result<DecodedCms, String> {
-    let tree = parse_asn1_tree(der);
-    let root = tree.first().ok_or("Invalid ASN.1 ContentInfo")?;
-    if root.tag_name != "SEQUENCE" || root.children.is_empty() {
+    let (root, _trailing) = read_tlv(der).map_err(|e| format!("Invalid ASN.1 ContentInfo: {e}"))?;
+    if root.class != 0 || !root.constructed || root.tag != 16 {
         return Err("Expected ASN.1 SEQUENCE for PKCS#7 / CMS / PFX".into());
+    }
+    let root_children = read_children(root.content)?;
+    if root_children.is_empty() {
+        return Err("Empty ASN.1 ContentInfo".into());
     }
 
     let fingerprints = compute_fingerprints(der);
 
     // Standard CMS / PKCS#7 ContentInfo: SEQUENCE { contentType OID, [0] EXPLICIT content }
-    let ct_oid = root
-        .children
-        .first()
-        .and_then(|c| c.value_preview.clone())
-        .ok_or("Missing ContentInfo contentType OID")?;
+    let ct_oid = read_oid(&root_children[0]).map_err(|_| "Missing ContentInfo contentType OID".to_owned())?;
     let ct_name = oid::display_name(&ct_oid);
 
     let mut version = None;
@@ -64,53 +63,73 @@ pub fn decode_cms_or_pkcs7(der: &[u8]) -> Result<DecodedCms, String> {
 
     if ct_oid == "1.2.840.113549.1.7.2" {
         // SignedData inside [0] EXPLICIT -> SEQUENCE
-        if let Some(signed_data) = root.children.get(1).and_then(|c| c.children.first()) {
+        if let Some(ctx0) = root_children.get(1)
+            && let Ok((signed_data, _)) = read_tlv(ctx0.content)
+            && signed_data.class == 0
+            && signed_data.constructed
+            && signed_data.tag == 16
+            && let Ok(sd_children) = read_children(signed_data.content)
+        {
             let mut idx = 0;
-            if let Some(v) = signed_data.children.get(idx)
-                && v.tag_name == "INTEGER"
+            if let Some(v) = sd_children.get(idx)
+                && v.class == 0
+                && v.tag == 2
+                && let Ok(vn) = read_uint(v)
             {
-                version = v.value_preview.clone();
-                if let Some(vs) = &version {
-                    details.push(("SignedData Version".into(), format!("v{vs}")));
-                }
+                let vs = vn.to_string();
+                details.push(("SignedData Version".into(), format!("v{vs}")));
+                version = Some(vs);
                 idx += 1;
             }
             // digestAlgorithms SET OF AlgorithmIdentifier
-            if let Some(algs) = signed_data.children.get(idx)
-                && algs.tag_name == "SET"
+            if let Some(algs) = sd_children.get(idx)
+                && algs.class == 0
+                && algs.constructed
+                && algs.tag == 17
+                && let Ok(alg_seqs) = read_children(algs.content)
             {
-                for alg_seq in &algs.children {
-                    if let Some(a_oid) = alg_seq.children.first().and_then(|n| n.value_preview.as_deref()) {
-                        digest_algorithms.push(oid::display_name(a_oid));
+                for alg_seq in &alg_seqs {
+                    if let Ok(parts) = read_children(alg_seq.content)
+                        && let Some(first) = parts.first()
+                        && let Ok(a_oid) = read_oid(first)
+                    {
+                        digest_algorithms.push(oid::display_name(&a_oid));
                     }
                 }
                 idx += 1;
             }
             // encapContentInfo SEQUENCE
-            if let Some(eci) = signed_data.children.get(idx)
-                && eci.tag_name == "SEQUENCE"
+            if let Some(eci) = sd_children.get(idx)
+                && eci.class == 0
+                && eci.constructed
+                && eci.tag == 16
+                && let Ok(eci_parts) = read_children(eci.content)
             {
-                if let Some(e_oid) = eci.children.first().and_then(|n| n.value_preview.as_deref()) {
-                    details.push(("Encapsulated Content".into(), format!("{} ({e_oid})", oid::display_name(e_oid))));
+                if let Some(first) = eci_parts.first()
+                    && let Ok(e_oid) = read_oid(first)
+                {
+                    details.push(("Encapsulated Content".into(), format!("{} ({e_oid})", oid::display_name(&e_oid))));
                 }
                 idx += 1;
             }
             // Optional [0] IMPLICIT certificates, [1] IMPLICIT crls, then SET OF SignerInfo
-            for child in signed_data.children.iter().skip(idx) {
-                if child.tag_class == "CONTEXT" && child.tag_number == 0 {
-                    for cert_node in &child.children {
-                        let start = cert_node.offset;
-                        let end = start + cert_node.header_len + cert_node.content_len;
-                        if let Some(slice) = der.get(start..end)
-                            && let Ok(c) = decode_certificate(slice)
-                        {
-                            embedded_certs.push(cert_to_embedded(&c, slice));
+            for child in sd_children.iter().skip(idx) {
+                if child.class == 2 && child.tag == 0
+                    && let Ok(cert_nodes) = read_children(child.content)
+                {
+                    for cert_node in &cert_nodes {
+                        if let Ok(c) = decode_certificate(cert_node.raw) {
+                            embedded_certs.push(cert_to_embedded(&c, cert_node.raw));
                         }
                     }
-                } else if child.tag_class == "CONTEXT" && child.tag_number == 1 {
-                    embedded_crls_count = child.children.len();
-                } else if child.tag_name == "SET" {
-                    signer_count = child.children.len();
+                } else if child.class == 2 && child.tag == 1
+                    && let Ok(crl_nodes) = read_children(child.content)
+                {
+                    embedded_crls_count = crl_nodes.len();
+                } else if child.class == 0 && child.constructed && child.tag == 17
+                    && let Ok(signers) = read_children(child.content)
+                {
+                    signer_count = signers.len();
                 }
             }
         }

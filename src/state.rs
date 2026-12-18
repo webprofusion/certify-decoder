@@ -1,17 +1,151 @@
 //! Application state and state transitions for Certify Decoder.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rune::{Latest, TextEdit, Tx};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::decoder::chain::reorder_blocks_leaf_to_root;
 use crate::decoder::pem::encode_pem;
-use crate::decoder::pfx::{DecodedPfx, decode_pfx, looks_like_pfx};
+use crate::decoder::pfx::{DecodedPfx, decode_pfx, looks_like_pfx, sanitize_pem_comment};
 use crate::decoder::samples::SamplePreset;
-use crate::decoder::{BlockPayload, DecodedBlock, Document};
+use crate::decoder::{BlockPayload, DecodedBlock, Document, ValidationProfile};
 use crate::updater::{APP_VERSION, UpdateCheckOutcome, UpdateStatus};
+
+/// Maximum single file size accepted by file open / drag-and-drop (32 MiB).
+pub const MAX_INPUT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPreferences {
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UserPreferences {
+    fn default() -> Self {
+        Self {
+            auto_update_check: true,
+        }
+    }
+}
+
+fn preferences_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("CertifyDecoder").join("settings.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join("Library").join("Application Support").join("CertifyDecoder").join("settings.json"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|p| p.join("certify-decoder").join("settings.json"))
+    }
+}
+
+pub fn load_user_preferences() -> UserPreferences {
+    let Some(path) = preferences_path() else {
+        return UserPreferences::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return UserPreferences::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_user_preferences(prefs: &UserPreferences) {
+    let Some(path) = preferences_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Write a file cleanly, restricting Unix permissions to `0600` when saving secret key material.
+pub fn write_file_secure(path: &Path, bytes: &[u8], is_secret: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if is_secret {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        return Ok(());
+    }
+    let _ = is_secret;
+    std::fs::write(path, bytes)
+}
+
+fn read_file_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{e}"))?;
+    if meta.len() > MAX_INPUT_FILE_BYTES {
+        return Err(format!(
+            "file exceeds {} MiB safety limit ({} bytes)",
+            MAX_INPUT_FILE_BYTES / (1024 * 1024),
+            meta.len()
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("{e}"))
+}
+
+/// Derive a safe `.pem` export filename from any source name so exporting PEM
+/// never defaults to overwriting an encrypted `.pfx` / `.p12` or binary `.der` container.
+pub fn derive_pem_export_filename(source_name: &str, certs_only_suffix: bool) -> String {
+    let base = Path::new(source_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("certificate");
+    let stem = Path::new(base)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("certificate");
+    let clean_stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches(['-', '.'])
+        .to_owned();
+    let stem_final = if clean_stem.is_empty() {
+        "certificate".to_owned()
+    } else {
+        clean_stem
+    };
+    if certs_only_suffix {
+        format!("{stem_final}-certs.pem")
+    } else {
+        format!("{stem_final}.pem")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -50,12 +184,15 @@ impl InspectorTab {
 }
 
 /// Active PKCS#12 / PFX container session (keeps raw PFX bytes & unlock state
-/// so users can enter a password, inspect the raw container, or view extracted PEM).
+/// so users can enter a password, inspect the raw container, or view extracted PEM
+/// without losing edits or reverting Certs-Only selection).
 pub struct PfxSession {
     pub source_name: String,
     pub raw_bytes: Vec<u8>,
     pub decoded: DecodedPfx,
     pub viewing_raw: bool,
+    pub include_private_keys: bool,
+    pub extracted_pem: Option<String>,
     pub prompt_open: bool,
     pub password_input: TextEdit,
     pub show_password: bool,
@@ -67,6 +204,10 @@ pub struct AppState {
     pub editor: TextEdit,
     /// Parsed PEM/DER document (blocks + chain analysis).
     pub doc: Document,
+    /// Active certificate validation profile (Public TLS vs Private PKI).
+    pub validation_profile: ValidationProfile,
+    /// Whether GitHub release checks run automatically on startup (default: true).
+    pub auto_update_check: bool,
     /// Currently selected PEM block index (0-based).
     pub selected_block: usize,
     /// Active inspector view tab on the right pane.
@@ -112,12 +253,15 @@ pub struct AppState {
 impl AppState {
     pub fn new_with_sample(preset: SamplePreset) -> Self {
         let text = preset.build();
-        let doc = Document::parse_text(preset.filename(), &text, false);
+        let validation_profile = ValidationProfile::PublicTls;
+        let doc = Document::parse_text_with_profile(preset.filename(), &text, false, validation_profile);
         let mut editor = TextEdit::new(text);
         editor.set_caret(0);
         let mut state = Self {
             editor,
             doc,
+            validation_profile,
+            auto_update_check: true,
             selected_block: 0,
             tab: InspectorTab::Overview,
             active_sample: Some(preset),
@@ -143,11 +287,63 @@ impl AppState {
         state
     }
 
+    pub fn set_validation_profile(&mut self, profile: ValidationProfile) {
+        if self.validation_profile == profile {
+            return;
+        }
+        self.validation_profile = profile;
+        let name = self.doc.source_name.clone();
+        let imported = self.doc.imported_from_der;
+        self.doc = Document::parse_text_with_profile(name, &self.editor.text, imported, profile);
+        // Preserve unlocked DecodedPfx payload if currently viewing raw PFX container
+        if let Some(session) = &self.pfx_session
+            && session.viewing_raw
+            && let Some(blk) = self.doc.blocks.first_mut()
+        {
+            blk.payload = BlockPayload::Pfx(Box::new(session.decoded.clone()));
+        }
+        if self.selected_block >= self.doc.blocks.len() {
+            self.selected_block = self.doc.blocks.len().saturating_sub(1);
+        }
+        self.doc_rev = self.doc_rev.wrapping_add(1);
+        self.notify(format!("Validation profile: {}", profile.label()));
+    }
+
+    pub fn toggle_validation_profile(&mut self) {
+        let next = match self.validation_profile {
+            ValidationProfile::PublicTls => ValidationProfile::PrivatePki,
+            ValidationProfile::PrivatePki => ValidationProfile::PublicTls,
+        };
+        self.set_validation_profile(next);
+    }
+
+    pub fn set_auto_update_check(&mut self, enabled: bool) {
+        self.auto_update_check = enabled;
+        save_user_preferences(&UserPreferences {
+            auto_update_check: enabled,
+        });
+        self.notify(if enabled {
+            "Automatic startup update checks enabled"
+        } else {
+            "Automatic startup update checks disabled"
+        });
+    }
+
+    /// Suggested filename for `Save PEM` that always uses a `.pem` extension distinct
+    /// from any original `.pfx`/`.p12`/`.der` source container.
+    pub fn suggested_pem_export_name(&self) -> String {
+        let certs_only = self
+            .pfx_session
+            .as_ref()
+            .is_some_and(|p| p.decoded.unlocked && !p.viewing_raw && !p.include_private_keys);
+        derive_pem_export_filename(&self.doc.source_name, certs_only)
+    }
+
     pub fn load_sample(&mut self, preset: SamplePreset) {
         let text = preset.build();
         self.editor = TextEdit::new(&text);
         self.editor.set_caret(0);
-        self.doc = Document::parse_text(preset.filename(), &text, false);
+        self.doc = Document::parse_text_with_profile(preset.filename(), &text, false, self.validation_profile);
         self.active_sample = Some(preset);
         self.pfx_session = None;
         self.inline_pfx_error = None;
@@ -164,13 +360,13 @@ impl AppState {
             .and_then(|n| n.to_str())
             .unwrap_or("certificate.pem")
             .to_owned();
-        match std::fs::read(path) {
+        match read_file_bounded(path) {
             Ok(bytes) => {
                 if looks_like_pfx(&bytes) {
                     self.load_pfx_bytes(name, bytes);
                     return;
                 }
-                let (text, doc) = Document::from_file_bytes(&name, &bytes);
+                let (text, doc) = Document::from_file_bytes_with_profile(&name, &bytes, self.validation_profile);
                 let count = doc.blocks.len();
                 let was_der = doc.imported_from_der;
                 self.editor = TextEdit::new(&text);
@@ -199,6 +395,7 @@ impl AppState {
     }
 
     pub fn load_pfx_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        let safe_name = sanitize_pem_comment(&name);
         match decode_pfx(&bytes, None) {
             Ok(decoded) => {
                 let has_items = !decoded.certs.is_empty()
@@ -209,13 +406,13 @@ impl AppState {
 
                 if decoded.unlocked && has_items {
                     let pem = format!(
-                        "# Unlocked from PKCS#12 / PFX ({name}, {} bytes · {mac_label})\n{}",
+                        "# Unlocked from PKCS#12 / PFX ({safe_name}, {} bytes · {mac_label})\n{}",
                         bytes.len(),
                         decoded.to_pem_bundle(true)
                     );
                     self.editor = TextEdit::new(&pem);
                     self.editor.set_caret(0);
-                    self.doc = Document::parse_text(&name, &pem, true);
+                    self.doc = Document::parse_text_with_profile(&name, &pem, true, self.validation_profile);
                     self.active_sample = None;
                     self.selected_block = 0;
                     self.reveal_secrets = false;
@@ -226,6 +423,8 @@ impl AppState {
                         raw_bytes: bytes,
                         decoded,
                         viewing_raw: false,
+                        include_private_keys: true,
+                        extracted_pem: Some(pem),
                         prompt_open: false,
                         password_input: TextEdit::default(),
                         show_password: false,
@@ -235,13 +434,13 @@ impl AppState {
                 } else {
                     let needs_pw = decoded.password_required;
                     let pem_text = format!(
-                        "# Binary PKCS#12 / PFX ({name}, {} bytes)\n{}",
+                        "# Binary PKCS#12 / PFX ({safe_name}, {} bytes)\n{}",
                         bytes.len(),
                         encode_pem("PKCS12", &bytes)
                     );
                     self.editor = TextEdit::new(&pem_text);
                     self.editor.set_caret(0);
-                    self.doc = Document::parse_text(&name, &pem_text, true);
+                    self.doc = Document::parse_text_with_profile(&name, &pem_text, true, self.validation_profile);
                     self.active_sample = None;
                     self.selected_block = 0;
                     self.reveal_secrets = false;
@@ -252,6 +451,8 @@ impl AppState {
                         raw_bytes: bytes,
                         decoded,
                         viewing_raw: true,
+                        include_private_keys: true,
+                        extracted_pem: None,
                         prompt_open: needs_pw,
                         password_input: TextEdit::default(),
                         show_password: false,
@@ -272,19 +473,22 @@ impl AppState {
 
     pub fn submit_pfx_password(&mut self) {
         if let Some(session) = &mut self.pfx_session {
-            let pw = session.password_input.text.clone();
-            match decode_pfx(&session.raw_bytes, Some(&pw)) {
+            let pw = Zeroizing::new(session.password_input.text.clone());
+            match decode_pfx(&session.raw_bytes, Some(pw.as_str())) {
                 Ok(unlocked) => {
                     let name = session.source_name.clone();
+                    let safe_name = sanitize_pem_comment(&name);
                     let raw_len = session.raw_bytes.len();
                     let summary = unlocked.summary_badge();
                     let mac_label = unlocked.mac_status.label();
                     let pem = format!(
-                        "# Unlocked from PKCS#12 / PFX ({name}, {raw_len} bytes · {mac_label})\n{}",
+                        "# Unlocked from PKCS#12 / PFX ({safe_name}, {raw_len} bytes · {mac_label})\n{}",
                         unlocked.to_pem_bundle(true)
                     );
                     session.decoded = unlocked;
                     session.viewing_raw = false;
+                    session.include_private_keys = true;
+                    session.extracted_pem = Some(pem.clone());
                     session.prompt_open = false;
                     session.password_input = TextEdit::default();
                     session.show_password = false;
@@ -292,7 +496,7 @@ impl AppState {
 
                     self.editor = TextEdit::new(&pem);
                     self.editor.set_caret(0);
-                    self.doc = Document::parse_text(&name, &pem, true);
+                    self.doc = Document::parse_text_with_profile(&name, &pem, true, self.validation_profile);
                     self.active_sample = None;
                     self.selected_block = 0;
                     self.reveal_secrets = false;
@@ -315,14 +519,15 @@ impl AppState {
         else {
             return;
         };
-        let pw = self.inline_pfx_password.text.clone();
-        match decode_pfx(&blk_der, Some(&pw)) {
+        let pw = Zeroizing::new(self.inline_pfx_password.text.clone());
+        match decode_pfx(&blk_der, Some(pw.as_str())) {
             Ok(unlocked) => {
                 let name = self.doc.source_name.clone();
+                let safe_name = sanitize_pem_comment(&name);
                 let summary = unlocked.summary_badge();
                 let mac_label = unlocked.mac_status.label();
                 let pem = format!(
-                    "# Unlocked from PKCS#12 / PFX ({name}, {} bytes · {mac_label})\n{}",
+                    "# Unlocked from PKCS#12 / PFX ({safe_name}, {} bytes · {mac_label})\n{}",
                     blk_der.len(),
                     unlocked.to_pem_bundle(true)
                 );
@@ -334,6 +539,8 @@ impl AppState {
                     raw_bytes: blk_der,
                     decoded: unlocked,
                     viewing_raw: false,
+                    include_private_keys: true,
+                    extracted_pem: Some(pem.clone()),
                     prompt_open: false,
                     password_input: TextEdit::default(),
                     show_password: false,
@@ -341,7 +548,7 @@ impl AppState {
                 });
                 self.editor = TextEdit::new(&pem);
                 self.editor.set_caret(0);
-                self.doc = Document::parse_text(&name, &pem, true);
+                self.doc = Document::parse_text_with_profile(&name, &pem, true, self.validation_profile);
                 self.active_sample = None;
                 self.selected_block = 0;
                 self.reveal_secrets = false;
@@ -368,16 +575,19 @@ impl AppState {
                 return;
             }
             let name = session.source_name.clone();
+            let safe_name = sanitize_pem_comment(&name);
             let raw_len = session.raw_bytes.len();
             let mac_label = session.decoded.mac_status.label();
             let pem = format!(
-                "# Unlocked from PKCS#12 / PFX ({name}, {raw_len} bytes · {mac_label})\n{}",
+                "# Unlocked from PKCS#12 / PFX ({safe_name}, {raw_len} bytes · {mac_label})\n{}",
                 session.decoded.to_pem_bundle(include_private_keys)
             );
             session.viewing_raw = false;
+            session.include_private_keys = include_private_keys;
+            session.extracted_pem = Some(pem.clone());
             self.editor = TextEdit::new(&pem);
             self.editor.set_caret(0);
-            self.doc = Document::parse_text(&name, &pem, true);
+            self.doc = Document::parse_text_with_profile(&name, &pem, true, self.validation_profile);
             self.selected_block = 0;
             self.reveal_secrets = false;
             self.doc_rev = self.doc_rev.wrapping_add(1);
@@ -400,7 +610,7 @@ impl AppState {
         let name = self.doc.source_name.clone();
         self.editor = TextEdit::new(&pem);
         self.editor.set_caret(0);
-        self.doc = Document::parse_text(name, &pem, true);
+        self.doc = Document::parse_text_with_profile(name, &pem, true, self.validation_profile);
         self.active_sample = None;
         self.selected_block = 0;
         self.reveal_secrets = false;
@@ -413,19 +623,37 @@ impl AppState {
         let Some(session) = &mut self.pfx_session else { return };
         if session.viewing_raw {
             if session.decoded.unlocked {
-                self.extract_pfx_to_pem(true);
+                // Preserve edited PEM and Certs-Only selection instead of unconditionally
+                // rebuilding with private keys included!
+                if let Some(saved_pem) = session.extracted_pem.clone() {
+                    let name = session.source_name.clone();
+                    session.viewing_raw = false;
+                    self.editor = TextEdit::new(&saved_pem);
+                    self.editor.set_caret(0);
+                    self.doc = Document::parse_text_with_profile(&name, &saved_pem, true, self.validation_profile);
+                    self.selected_block = 0;
+                    self.reveal_secrets = false;
+                    self.doc_rev = self.doc_rev.wrapping_add(1);
+                    self.init_default_expansions();
+                } else {
+                    let include_keys = session.include_private_keys;
+                    self.extract_pfx_to_pem(include_keys);
+                }
             } else {
                 session.prompt_open = true;
             }
         } else {
+            // Snapshot current extracted PEM editor buffer before switching to raw container view
+            session.extracted_pem = Some(self.editor.text.clone());
             let name = session.source_name.clone();
+            let safe_name = sanitize_pem_comment(&name);
             let pem_text = format!(
-                "# Binary PKCS#12 / PFX ({name}, {} bytes)\n{}",
+                "# Binary PKCS#12 / PFX ({safe_name}, {} bytes)\n{}",
                 session.raw_bytes.len(),
                 encode_pem("PKCS12", &session.raw_bytes)
             );
             session.viewing_raw = true;
-            let mut doc = Document::parse_text(&name, &pem_text, true);
+            let mut doc = Document::parse_text_with_profile(&name, &pem_text, true, self.validation_profile);
             // Preserve the unlocked DecodedPfx payload inside block 0 so the container inspector shows all decrypted bags!
             if let Some(blk) = doc.blocks.first_mut() {
                 blk.payload = BlockPayload::Pfx(Box::new(session.decoded.clone()));
@@ -450,26 +678,33 @@ impl AppState {
         }
         let mut combined = String::new();
         let mut loaded = 0usize;
+        let mut failed = 0usize;
         for path in paths {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-            if let Ok(bytes) = std::fs::read(path) {
-                let (text, _) = Document::from_file_bytes(name, &bytes);
-                if !combined.is_empty() {
+            match read_file_bounded(path) {
+                Ok(bytes) => {
+                    let (text, _) =
+                        Document::from_file_bytes_with_profile(name, &bytes, self.validation_profile);
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str("# Source: ");
+                    combined.push_str(&sanitize_pem_comment(name));
                     combined.push('\n');
+                    combined.push_str(text.trim_end());
+                    combined.push('\n');
+                    loaded += 1;
                 }
-                combined.push_str("# Source: ");
-                combined.push_str(name);
-                combined.push('\n');
-                combined.push_str(text.trim_end());
-                combined.push('\n');
-                loaded += 1;
+                Err(_) => {
+                    failed += 1;
+                }
             }
         }
         if loaded > 0 {
             let title = format!("{loaded} files combined");
             self.editor = TextEdit::new(&combined);
             self.editor.set_caret(0);
-            self.doc = Document::parse_text(title, &combined, false);
+            self.doc = Document::parse_text_with_profile(title, &combined, false, self.validation_profile);
             self.active_sample = None;
             self.pfx_session = None;
             self.inline_pfx_error = None;
@@ -477,7 +712,16 @@ impl AppState {
             self.reveal_secrets = false;
             self.doc_rev = self.doc_rev.wrapping_add(1);
             self.init_default_expansions();
-            self.notify(format!("Combined {loaded} files ({} blocks)", self.doc.blocks.len()));
+            if failed > 0 {
+                self.notify(format!(
+                    "Combined {loaded} files ({} blocks · {failed} skipped)",
+                    self.doc.blocks.len()
+                ));
+            } else {
+                self.notify(format!("Combined {loaded} files ({} blocks)", self.doc.blocks.len()));
+            }
+        } else if failed > 0 {
+            self.notify(format!("Failed to read {failed} file(s)"));
         }
     }
 
@@ -488,7 +732,17 @@ impl AppState {
             self.doc.source_name.clone()
         };
         self.active_sample = None;
-        self.doc = Document::parse_text(name, &self.editor.text, false);
+        self.reveal_secrets = false;
+        if let Some(session) = &mut self.pfx_session {
+            if session.viewing_raw {
+                // User edited away from the raw PKCS#12 container view — drop stale session.
+                self.pfx_session = None;
+            } else {
+                // Keep edited extracted PEM synced so toggling views preserves edits!
+                session.extracted_pem = Some(self.editor.text.clone());
+            }
+        }
+        self.doc = Document::parse_text_with_profile(name, &self.editor.text, false, self.validation_profile);
         if self.selected_block >= self.doc.blocks.len() {
             self.selected_block = self.doc.blocks.len().saturating_sub(1);
         }
@@ -522,13 +776,24 @@ impl AppState {
     }
 
     pub fn reorder_chain(&mut self) {
-        if self.doc.blocks.len() < 2 {
+        if self.doc.chain.links.len() < 2 {
             return;
         }
-        let reordered = reorder_blocks_leaf_to_root(&self.doc.blocks, &self.doc.chain);
+        let reordered =
+            reorder_blocks_leaf_to_root(&self.editor.text, &self.doc.blocks, &self.doc.chain);
         self.editor = TextEdit::new(&reordered);
         self.editor.set_caret(0);
-        self.doc = Document::parse_text(self.doc.source_name.clone(), &reordered, false);
+        if let Some(session) = &mut self.pfx_session
+            && !session.viewing_raw
+        {
+            session.extracted_pem = Some(reordered.clone());
+        }
+        self.doc = Document::parse_text_with_profile(
+            self.doc.source_name.clone(),
+            &reordered,
+            self.doc.imported_from_der,
+            self.validation_profile,
+        );
         self.selected_block = 0;
         self.doc_rev = self.doc_rev.wrapping_add(1);
         self.init_default_expansions();
@@ -546,15 +811,26 @@ impl AppState {
             if i > 0 {
                 pem.push('\n');
             }
-            pem.push_str(&format!("# Extracted Cert #{}: {}\n", i + 1, c.common_name));
+            pem.push_str(&format!(
+                "# Extracted Cert #{}: {}\n",
+                i + 1,
+                sanitize_pem_comment(&c.common_name)
+            ));
             pem.push_str(&encode_pem("CERTIFICATE", &c.raw_der));
         }
         let count = cms.embedded_certs.len();
         self.editor = TextEdit::new(&pem);
         self.editor.set_caret(0);
-        self.doc = Document::parse_text(format!("Extracted {count} certs"), &pem, false);
+        self.doc = Document::parse_text_with_profile(
+            format!("Extracted {count} certs"),
+            &pem,
+            false,
+            self.validation_profile,
+        );
         self.active_sample = None;
+        self.pfx_session = None;
         self.selected_block = 0;
+        self.reveal_secrets = false;
         self.doc_rev = self.doc_rev.wrapping_add(1);
         self.init_default_expansions();
         self.notify(format!("Extracted {count} certificate(s) to PEM"));
@@ -562,12 +838,13 @@ impl AppState {
 
     pub fn clear_editor(&mut self) {
         self.editor = TextEdit::new("");
-        self.doc = Document::parse_text("Untitled.pem", "", false);
+        self.doc = Document::parse_text_with_profile("Untitled.pem", "", false, self.validation_profile);
         self.active_sample = None;
         self.pfx_session = None;
         self.inline_pfx_password = TextEdit::default();
         self.inline_pfx_error = None;
         self.selected_block = 0;
+        self.reveal_secrets = false;
         self.doc_rev = self.doc_rev.wrapping_add(1);
         self.notify("Cleared editor — paste PEM or drop any cert/key/DER/PFX file");
     }

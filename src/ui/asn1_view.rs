@@ -5,7 +5,7 @@
 //! for the currently selected node!
 
 use rune::{Color, Cursor, El, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, ScrollBar};
 
 use crate::decoder::DecodedBlock;
 use crate::decoder::asn1::Asn1Node;
@@ -13,6 +13,32 @@ use crate::state::AppState;
 use crate::ui::{ThemeColors, icons, sized};
 
 pub fn asn1_view(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColors) -> El {
+    let is_secret = blk.is_unencrypted_private_key();
+    if is_secret && !s.reveal_secrets {
+        return col()
+            .key("asn1-view-masked")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(18.0)
+            .gap(12.0)
+            .child(
+                Callout::warning()
+                    .title("Private Key ASN.1 Material Masked")
+                    .description("ASN.1 scalar values and raw key bytes are hidden while Reveal Secrets is off to prevent accidental exposure.")
+                    .action(
+                        Button::new("Reveal Secrets")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::EYE)
+                            .on_press(|st: &mut AppState| st.reveal_secrets = true)
+                            .build(k)
+                            .key("asn1-reveal-secrets"),
+                    )
+                    .build(k),
+            );
+    }
+
     let total_nodes = count_nodes(&blk.asn1_tree);
 
     let toolbar = row()
@@ -82,7 +108,7 @@ pub fn asn1_view(s: &AppState, blk: &DecodedBlock, k: &Kit, tc: &ThemeColors) ->
         .and_then(|id| find_node(&blk.asn1_tree, id))
         .or_else(|| blk.asn1_tree.first());
 
-    let detail_bar = build_selected_node_detail(selected_node, k, tc);
+    let detail_bar = build_selected_node_detail(selected_node, is_secret, k, tc);
 
     col()
         .key("asn1-view")
@@ -202,7 +228,7 @@ fn render_node(
     }
 }
 
-fn build_selected_node_detail(node: Option<&Asn1Node>, k: &Kit, tc: &ThemeColors) -> El {
+fn build_selected_node_detail(node: Option<&Asn1Node>, is_secret: bool, k: &Kit, tc: &ThemeColors) -> El {
     let Some(n) = node else {
         return row()
             .w_full()
@@ -249,12 +275,16 @@ fn build_selected_node_detail(node: Option<&Asn1Node>, k: &Kit, tc: &ThemeColors
                 )
                 .child(spacer())
                 .child(
-                    Button::new("Copy Hex")
+                    Button::new(if is_secret { "Copy Hex (30s)" } else { "Copy Hex" })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Mini)
                         .icon(&icons::COPY)
                         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                            s.copy_text(tx, "ASN.1 node hex", hex_copy.clone());
+                            if is_secret {
+                                s.copy_secret_text(tx, "private key ASN.1 hex", hex_copy.clone());
+                            } else {
+                                s.copy_text(tx, "ASN.1 node hex", hex_copy.clone());
+                            }
                         })
                         .build(k),
                 ),

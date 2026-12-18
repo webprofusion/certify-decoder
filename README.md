@@ -15,8 +15,9 @@ A native GPU-rendered Rust desktop application for decoding, auditing, and inspe
     - **Hex & Raw**: Canonical 16-byte-per-row Hex + ASCII dump with Copy Hex, Copy Base64, and Save `.der`.
 - **Full PKCS#12 / PFX Support (`.pfx`, `.p12`)**: Auto-unlocks passwordless PFX files or prompts with a secure password dialog for encrypted keystores; supports modern PBES2 (PBKDF2-HMAC-SHA1/256/384/512 + AES-128/192/256-CBC) and legacy PKCS#12 PBES1 (3DES-CBC, RC2-40/128-CBC, RC4), BER indefinite-length encoding, MAC verification (HMAC-SHA1/256/384/512 + PBMAC1), SafeBag extraction (certificates, private keys, CRLs, `friendlyName`, `localKeyID`, Microsoft CSP attributes), and one-click toggle between extracted PEM and raw container views.
 - **Automatic Binary DER Detection**: Open or drag-and-drop raw `.der`/`.crt`/`.cer`/`.p7b`/`.pfx`/`.p12` files — auto-probed and converted into canonical PEM alongside full decoding.
+- **Public TLS / Private PKI Validation Mode**: Switch between Public WebPKI (dated CA/Browser Forum TLS BR §6.3.2 validity thresholds: 398d / 200d / 100d / 47d) and Private / Internal PKI diagnostics.
 - **Dark & Light Themes** + Keyboard Shortcuts (`Ctrl+O` Open File, `Ctrl+1..4` Inspector Tabs).
-- **In-App GitHub Update Check**: Automatically checks GitHub Releases in the background on startup (and on demand via the version button in the top bar) with one-click download links for your platform.
+- **Optional In-App GitHub Update Check**: Automatically checks GitHub Releases in the background on startup by default, with a one-click toggle in the version dialog (and `--no-update-check` / `CERTIFY_NO_UPDATE_CHECK=1` offline override).
 - **Zero-C Pure Rust**: No OpenSSL or native C toolchain required.
 
 ## Running
@@ -43,7 +44,7 @@ cargo run -- --snap preview-chain.png --scene chain --size 1420x880 --scale 2
 Builds the release binary and Windows x64 installer (registering **Certify Decoder** in Windows **Open with**, **Default Apps**, and optional default double-click associations for `.pem`, `.crt`, `.cer`, `.der`, `.pfx`, `.p12`, `.csr`, `.crl`, `.p7b`, `.p7c`, `.key`, and `.pub`):
 
 ```powershell
-# Builds target\release\certify-decoder.exe and target\installer\CertifyDecoderSetup-0.2.0-x64.exe
+# Builds target\release\certify-decoder.exe and target\installer\CertifyDecoderSetup-0.2.1-x64.exe
 powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 

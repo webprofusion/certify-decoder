@@ -13,7 +13,48 @@ use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
 
 use super::asn1::{format_hex_compact, format_hex_plain};
+use super::chain::{SigVerifyStatus, dn_matches, verify_signature_raw};
 use super::oid;
+use super::pfx::{read_children, read_tlv, read_uint};
+
+/// Validation policy context for certificate compliance diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum ValidationProfile {
+    /// Publicly trusted WebPKI / CA/Browser Forum TLS Baseline Requirements.
+    #[default]
+    PublicTls,
+    /// Private / enterprise / internal PKI (omits public CA/B Forum lifetime compliance verdicts).
+    PrivatePki,
+}
+
+impl ValidationProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            ValidationProfile::PublicTls => "Public TLS",
+            ValidationProfile::PrivatePki => "Private PKI",
+        }
+    }
+}
+
+/// CA/Browser Forum TLS BR §6.3.2 maximum subscriber certificate validity schedule
+/// estimated from the certificate's `notBefore` timestamp (UTC).
+///
+/// Returns `(max_days, policy_window_label)`.
+pub fn public_tls_max_validity_days(not_before_ts: i64) -> (i64, &'static str) {
+    let mar_2026 = Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap().timestamp();
+    let mar_2027 = Utc.with_ymd_and_hms(2027, 3, 15, 0, 0, 0).unwrap().timestamp();
+    let mar_2029 = Utc.with_ymd_and_hms(2029, 3, 15, 0, 0, 0).unwrap().timestamp();
+
+    if not_before_ts >= mar_2029 {
+        (47, "from 15 Mar 2029")
+    } else if not_before_ts >= mar_2027 {
+        (100, "15 Mar 2027 – 14 Mar 2029")
+    } else if not_before_ts >= mar_2026 {
+        (200, "15 Mar 2026 – 14 Mar 2027")
+    } else {
+        (398, "before 15 Mar 2026")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DiagSeverity {
@@ -125,7 +166,14 @@ pub struct DecodedCert {
     pub serial_hex: String,
     pub serial_decimal: Option<String>,
     pub role: CertRole,
+    /// True when Subject DN equals Issuer DN (RFC 5280 §6.1 self-issued; includes CA key rollover certs).
+    pub is_self_issued: bool,
+    /// True only when self-issued AND cryptographically signed by its own public key.
     pub is_self_signed: bool,
+    /// Result of verifying this certificate's signature with its own SPKI when self-issued.
+    pub self_signature_verified: Option<bool>,
+    /// Post-chain cryptographic verification result against the resolved issuer in the document.
+    pub chain_sig_status: Option<SigVerifyStatus>,
     pub is_ca: bool,
     pub path_len: Option<u32>,
     pub subject: DistinguishedName,
@@ -136,8 +184,10 @@ pub struct DecodedCert {
     pub not_after_utc: String,
     pub validity_status: ValidityStatus,
     pub validity_summary: String,
+    pub total_secs: i64,
     pub total_days: i64,
     pub elapsed_fraction: f32,
+    pub validation_profile: ValidationProfile,
     pub public_key: PublicKeySummary,
     pub signature_algorithm: String,
     pub signature_algorithm_oid: String,
@@ -159,13 +209,21 @@ pub struct DecodedCert {
 }
 
 pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
-    let (_, cert) = X509Certificate::from_der(der).map_err(|e| format!("X.509 DER parse error: {e}"))?;
+    decode_certificate_with_profile(der, ValidationProfile::PublicTls)
+}
+
+pub fn decode_certificate_with_profile(
+    der: &[u8],
+    profile: ValidationProfile,
+) -> Result<DecodedCert, String> {
+    let (trailing, cert) =
+        X509Certificate::from_der(der).map_err(|e| format!("X.509 DER parse error: {e}"))?;
 
     let version = match cert.version() {
         X509Version::V1 => "v1 (0)".to_owned(),
         X509Version::V2 => "v2 (1)".to_owned(),
         X509Version::V3 => "v3 (2)".to_owned(),
-        X509Version(n) => format!("v{} ({n})", n + 1),
+        X509Version(n) => format!("v{} ({n})", u64::from(n) + 1),
     };
 
     let serial_bytes = cert.raw_serial();
@@ -182,7 +240,7 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
 
     let subject = parse_dn(cert.subject());
     let issuer = parse_dn(cert.issuer());
-    let is_self_signed = cert.subject() == cert.issuer();
+    let is_self_issued = dn_matches(cert.subject(), cert.issuer());
 
     let not_before_ts = cert.validity().not_before.timestamp();
     let not_after_ts = cert.validity().not_after.timestamp();
@@ -190,18 +248,26 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
     let not_after_utc = format_ts(not_after_ts);
 
     let now_ts = Utc::now().timestamp();
-    let total_secs = (not_after_ts - not_before_ts).max(1);
-    let total_days = total_secs / 86_400;
-    let elapsed_fraction = ((now_ts - not_before_ts) as f64 / total_secs as f64).clamp(0.0, 1.0) as f32;
+    let validity_inverted = not_after_ts < not_before_ts;
+    let raw_duration_secs = not_after_ts.saturating_sub(not_before_ts);
+    let total_secs = raw_duration_secs.max(1);
+    let total_days = raw_duration_secs.max(0) / 86_400;
+    let elapsed_fraction = if validity_inverted {
+        1.0
+    } else {
+        (now_ts.saturating_sub(not_before_ts) as f64 / total_secs as f64).clamp(0.0, 1.0) as f32
+    };
 
-    let (validity_status, validity_summary) = if now_ts < not_before_ts {
-        let diff = not_before_ts - now_ts;
+    let (validity_status, validity_summary) = if validity_inverted {
+        (ValidityStatus::Expired, "Invalid validity window (notAfter < notBefore)".to_owned())
+    } else if now_ts < not_before_ts {
+        let diff = not_before_ts.saturating_sub(now_ts);
         (ValidityStatus::NotYetValid, format!("Valid in {}", format_duration_human(diff)))
     } else if now_ts > not_after_ts {
-        let diff = now_ts - not_after_ts;
+        let diff = now_ts.saturating_sub(not_after_ts);
         (ValidityStatus::Expired, format!("Expired {} ago", format_duration_human(diff)))
     } else {
-        let remaining = not_after_ts - now_ts;
+        let remaining = not_after_ts.saturating_sub(now_ts);
         if remaining <= 30 * 86_400 {
             (ValidityStatus::ExpiringSoon, format!("Expires in {}", format_duration_human(remaining)))
         } else {
@@ -212,10 +278,27 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
     let public_key = decode_spki(cert.public_key());
 
     let sig_oid = cert.signature_algorithm.algorithm.to_id_string();
+    let tbs_sig_oid = cert.tbs_certificate.signature.algorithm.to_id_string();
+    let sig_alg_mismatch = sig_oid != tbs_sig_oid;
     let signature_algorithm = oid::display_name(&sig_oid);
     let signature_is_weak = oid::is_weak_signature_oid(&sig_oid);
     let signature_hex = format_hex_compact(&cert.signature_value.data, 128);
     let tbs_sha256 = format_hex_compact(&Sha256::digest(cert.tbs_certificate.as_ref()), 64);
+
+    // RFC 5280 §§3.2, 6.1: Name equality establishes self-issued status;
+    // a genuine self-signature requires verifying the signature with the cert's own public key.
+    let self_signature_verified = if is_self_issued {
+        let (res, _) = verify_signature_raw(
+            cert.tbs_certificate.as_ref(),
+            &cert.signature_value.data,
+            &sig_oid,
+            cert.public_key().raw,
+        );
+        res
+    } else {
+        None
+    };
+    let is_self_signed = is_self_issued && self_signature_verified == Some(true);
 
     let fingerprints = compute_fingerprints(der);
 
@@ -258,23 +341,49 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
     };
 
     let mut diagnostics = Vec::new();
-    match validity_status {
-        ValidityStatus::Expired => diagnostics.push(Diagnostic {
+    if validity_inverted {
+        diagnostics.push(Diagnostic {
             severity: DiagSeverity::Error,
-            title: "Certificate Expired".into(),
-            detail: format!("Expired on {not_after_utc} ({validity_summary})."),
-        }),
-        ValidityStatus::NotYetValid => diagnostics.push(Diagnostic {
+            title: "Inverted Validity Period".into(),
+            detail: format!("notAfter ({not_after_utc}) is earlier than notBefore ({not_before_utc})."),
+        });
+    } else {
+        match validity_status {
+            ValidityStatus::Expired => diagnostics.push(Diagnostic {
+                severity: DiagSeverity::Error,
+                title: "Certificate Expired".into(),
+                detail: format!("Expired on {not_after_utc} ({validity_summary})."),
+            }),
+            ValidityStatus::NotYetValid => diagnostics.push(Diagnostic {
+                severity: DiagSeverity::Error,
+                title: "Not Yet Valid".into(),
+                detail: format!("Validity does not begin until {not_before_utc}."),
+            }),
+            ValidityStatus::ExpiringSoon => diagnostics.push(Diagnostic {
+                severity: DiagSeverity::Warning,
+                title: "Expiring Soon".into(),
+                detail: format!("Expires within 30 days on {not_after_utc} ({validity_summary})."),
+            }),
+            ValidityStatus::Valid => {}
+        }
+    }
+
+    if sig_alg_mismatch {
+        diagnostics.push(Diagnostic {
             severity: DiagSeverity::Error,
-            title: "Not Yet Valid".into(),
-            detail: format!("Validity does not begin until {not_before_utc}."),
-        }),
-        ValidityStatus::ExpiringSoon => diagnostics.push(Diagnostic {
+            title: "Signature Algorithm Mismatch (RFC 5280 §4.1.1.2)".into(),
+            detail: format!(
+                "Outer signatureAlgorithm ({sig_oid}) differs from tbsCertificate.signature ({tbs_sig_oid})."
+            ),
+        });
+    }
+
+    if !trailing.is_empty() {
+        diagnostics.push(Diagnostic {
             severity: DiagSeverity::Warning,
-            title: "Expiring Soon".into(),
-            detail: format!("Expires within 30 days on {not_after_utc} ({validity_summary})."),
-        }),
-        ValidityStatus::Valid => {}
+            title: "Trailing Bytes After DER Certificate".into(),
+            detail: format!("{} unexpected trailing byte(s) followed the X.509 ASN.1 structure.", trailing.len()),
+        });
     }
 
     if signature_is_weak {
@@ -305,12 +414,27 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
         });
     }
 
-    if !is_ca && is_tls_server && total_days > 398 {
-        diagnostics.push(Diagnostic {
-            severity: DiagSeverity::Warning,
-            title: format!("Long TLS Validity ({total_days} days)"),
-            detail: "Publicly trusted TLS certificates are capped at 398 days (and trending shorter).".into(),
-        });
+    // CA/B Forum TLS BR §6.3.2 validity cap applies only under the Public TLS validation profile,
+    // comparing exact durations (seconds) before rounding for display.
+    if profile == ValidationProfile::PublicTls && !is_ca && is_tls_server && !validity_inverted {
+        let (max_days, policy_window) = public_tls_max_validity_days(not_before_ts);
+        let max_secs = max_days.saturating_mul(86_400);
+        if raw_duration_secs > max_secs {
+            let extra_secs = raw_duration_secs - (total_days * 86_400);
+            let duration_label = if extra_secs > 0 {
+                format!("{total_days}d + {}s", extra_secs)
+            } else {
+                format!("{total_days} days")
+            };
+            diagnostics.push(Diagnostic {
+                severity: DiagSeverity::Warning,
+                title: format!("Long TLS Validity ({duration_label} · public limit {max_days}d)"),
+                detail: format!(
+                    "Public TLS profile (estimated from notBefore {}, window {policy_window}): CA/B Forum TLS BR §6.3.2 caps publicly trusted TLS subscriber certificates at {max_days} days. Switch to Private PKI mode for internal certificates.",
+                    not_before_utc.get(..10).unwrap_or(&not_before_utc),
+                ),
+            });
+        }
     }
 
     if is_ca && !key_usages.is_empty() && !key_usages.iter().any(|u| u == "Key Cert Sign") {
@@ -334,7 +458,10 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
         serial_hex,
         serial_decimal,
         role,
+        is_self_issued,
         is_self_signed,
+        self_signature_verified,
+        chain_sig_status: None,
         is_ca,
         path_len,
         subject,
@@ -345,8 +472,10 @@ pub fn decode_certificate(der: &[u8]) -> Result<DecodedCert, String> {
         not_after_utc,
         validity_status,
         validity_summary,
+        total_secs: raw_duration_secs.max(0),
         total_days,
         elapsed_fraction,
+        validation_profile: profile,
         public_key,
         signature_algorithm,
         signature_algorithm_oid: sig_oid,
@@ -718,9 +847,10 @@ pub fn decode_extension(
                 let log_id_hex = format_hex_compact(s.id.key_id, 32);
                 let ts_sec = (s.timestamp / 1000) as i64;
                 let ts_utc = format_ts(ts_sec);
-                let alg = format!("SCT v{} ({} B sig)", s.version.0 + 1, s.signature.data.len());
+                let ver_num = u16::from(s.version.0) + 1;
+                let alg = format!("SCT v{ver_num} ({} B sig)", s.signature.data.len());
                 scts.push(SctEntry {
-                    version: format!("v{}", s.version.0 + 1),
+                    version: format!("v{ver_num}"),
                     log_id_hex: log_id_hex.clone(),
                     timestamp_utc: ts_utc.clone(),
                     hash_sig_alg: alg.clone(),
@@ -751,10 +881,25 @@ pub fn decode_extension(
         _ => {
             // Handle TLS Feature (1.3.6.1.5.5.7.1.24) & CT Poison (1.3.6.1.4.1.11129.2.4.3) & OCSP No Check
             if oid_str == "1.3.6.1.5.5.7.1.24" {
-                let must_staple = ext.value.contains(&5);
-                let desc = if must_staple { "status_request (5) — OCSP Must-Staple" } else { "TLS Feature Extension" };
-                items.push(("Feature".into(), desc.into()));
-                summary = desc.into();
+                // RFC 7633 TLS Feature: SEQUENCE OF INTEGER (5 = status_request / OCSP Must-Staple, 17 = status_request_v2)
+                let features = parse_tls_feature_ids(ext.value);
+                if features.is_empty() {
+                    items.push(("Raw Value".into(), format_hex_compact(ext.value, 48)));
+                    summary = "TLS Feature Extension".into();
+                } else {
+                    let labels: Vec<String> = features
+                        .iter()
+                        .map(|&id| match id {
+                            5 => "status_request (5) — OCSP Must-Staple".into(),
+                            17 => "status_request_v2 (17) — OCSP Multi-Staple".into(),
+                            other => format!("TLS Extension ID {other}"),
+                        })
+                        .collect();
+                    for lbl in &labels {
+                        items.push(("Feature".into(), lbl.clone()));
+                    }
+                    summary = labels.join(", ");
+                }
             } else if oid_str == "1.3.6.1.4.1.11129.2.4.3" {
                 items.push(("Marker".into(), "Certificate Transparency Precertificate Poison (NULL)".into()));
                 summary = "Precertificate Poison".into();
@@ -820,7 +965,7 @@ fn parse_rfc6962_scts(ext_val: &[u8]) -> Vec<SctEntry> {
             break;
         }
         let sct = &list_bytes[pos..pos + sct_len];
-        let version = format!("v{}", sct[0] + 1);
+        let version = format!("v{}", u16::from(sct[0]) + 1);
         let log_id_hex = format_hex_compact(&sct[1..33], 32);
         let ts_ms = u64::from_be_bytes([sct[33], sct[34], sct[35], sct[36], sct[37], sct[38], sct[39], sct[40]]);
         let ext_len = u16::from_be_bytes([sct[41], sct[42]]) as usize;
@@ -903,6 +1048,19 @@ pub fn format_duration_human(secs: i64) -> String {
     } else {
         format!("{mins}m")
     }
+}
+
+fn parse_tls_feature_ids(ext_val: &[u8]) -> Vec<u64> {
+    let Ok((seq, _)) = read_tlv(ext_val) else {
+        return Vec::new();
+    };
+    if seq.class != 0 || !seq.constructed || seq.tag != 16 {
+        return Vec::new();
+    }
+    let Ok(children) = read_children(seq.content) else {
+        return Vec::new();
+    };
+    children.iter().filter_map(|c| read_uint(c).ok()).collect()
 }
 
 fn decode_small_uint(bytes: &[u8]) -> u64 {

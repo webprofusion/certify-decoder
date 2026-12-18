@@ -39,14 +39,14 @@ echo "==> Building Certify Decoder v${VERSION} macOS Universal Installer"
 if [[ -z "$ARM64_BIN" ]]; then
     echo "==> Compiling aarch64-apple-darwin..."
     rustup target add aarch64-apple-darwin
-    (cd "$REPO_ROOT" && CERTIFY_APP_VERSION="$VERSION" cargo build --release --target aarch64-apple-darwin)
+    (cd "$REPO_ROOT" && CERTIFY_APP_VERSION="$VERSION" cargo build --release --locked --target aarch64-apple-darwin)
     ARM64_BIN="$REPO_ROOT/target/aarch64-apple-darwin/release/certify-decoder"
 fi
 
 if [[ -z "$X86_64_BIN" ]]; then
     echo "==> Compiling x86_64-apple-darwin..."
     rustup target add x86_64-apple-darwin
-    (cd "$REPO_ROOT" && CERTIFY_APP_VERSION="$VERSION" cargo build --release --target x86_64-apple-darwin)
+    (cd "$REPO_ROOT" && CERTIFY_APP_VERSION="$VERSION" cargo build --release --locked --target x86_64-apple-darwin)
     X86_64_BIN="$REPO_ROOT/target/x86_64-apple-darwin/release/certify-decoder"
 fi
 

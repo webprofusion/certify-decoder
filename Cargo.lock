@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "certify-decoder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "base64",
@@ -168,6 +168,7 @@ dependencies = [
  "spki",
  "winresource",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

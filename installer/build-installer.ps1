@@ -62,7 +62,7 @@ if (-not $SkipCargoBuild) {
     $prevVer = $env:CERTIFY_APP_VERSION
     try {
         $env:CERTIFY_APP_VERSION = $AppVersion
-        & cargo build --release
+        & cargo build --release --locked
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
         }
